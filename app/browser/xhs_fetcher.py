@@ -339,6 +339,24 @@ async def _xhs_page_failure(page) -> str:
     return ""
 
 
+async def _xhs_empty_profile_hint(page) -> str:
+    """主页明确写着「还没有发布任何内容」时给出确定结论，而不是含糊的抓取失败。"""
+    try:
+        text = await page.locator("body").inner_text(timeout=1200)
+    except Exception:
+        try:
+            text = await page.evaluate(
+                "() => (document.body && document.body.innerText || '').slice(0, 2000)")
+        except Exception:
+            return ""
+    normalized = " ".join(str(text or "").split())
+    if any(marker in normalized for marker in (
+            "还没有发布任何内容", "还没有发布过笔记", "还没有发布笔记",
+            "暂无笔记", "还没有任何笔记")):
+        return "empty:该账号还没有发布任何笔记"
+    return ""
+
+
 async def fetch_xhs_notes(mgr: BrowserManager, identity: Identity, user_id: str,
                           known_ids: Set[str], xsec_token: str = "", xsec_source: str = "",
                           max_scrolls: int = 8, settle_ms: int = 1800,
@@ -426,6 +444,9 @@ async def fetch_xhs_notes(mgr: BrowserManager, identity: Identity, user_id: str,
             final_url = page.url
             if not collected:
                 page_failure = await _xhs_page_failure(page)
+                if not page_failure:
+                    # 主页明写「还没有发布任何内容」时，这是数据为空而不是抓取失败
+                    page_failure = await _xhs_empty_profile_hint(page)
         if not collected and not error:
             error = page_failure or "未拦截到笔记（创作者可能暂无公开笔记，或页面接口已调整）"
         if not collected:

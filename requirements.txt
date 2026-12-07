@@ -12,8 +12,10 @@ openpyxl>=3.1.5          # 监控报告:Excel 导出
 PyExecJS>=1.5.1           # 发布:运行小红书创作平台签名 JS(需 Node.js)
 opencv-python-headless>=4.8  # 发布:视频封面与元数据
 Pillow>=12.3.0            # 发布:真实图片格式/尺寸与有界元信息校验
+qrcode>=8.0              # B站 扫码登录:把登录 URL 渲染成二维码(PNG)
 numpy>=1.24               # opencv 依赖
 
 websockets>=12
 yt-dlp>=2025.1.15        # 通用分享链接解析/下载（抖音、B站、YouTube 等及通用媒体页）
 imageio-ffmpeg>=0.5.1    # 内置 ffmpeg 兜底：仅音频提取与分离音视频流合并
+mcp>=1.2.0               # MCP server(mcp_server.py):供 AI 直接调用发布/登录/人工介入

@@ -133,6 +133,7 @@ async def publish_xhs(mgr: BrowserManager, identity: Identity, storage_state_jso
                       timeout_seconds: int = 180,
                       mode: str = "browser",
                       visibility: str = "public",
+                      ai_declaration: str = "none",
                       on_submit=None, preserve_error: bool = False
                       ) -> Tuple[bool, str, str | XhsApiError]:
     """发布一条小红书笔记。返回 (ok, result_url, error)。
@@ -155,8 +156,15 @@ async def publish_xhs(mgr: BrowserManager, identity: Identity, storage_state_jso
         outcome = await publish_xhs_browser(
             mgr, identity, media_type, title, desc, tags, files,
             timeout_seconds=timeout_seconds, visibility=visibility,
+            ai_declaration=ai_declaration,
             on_submit=on_submit)
         return outcome.legacy()
+
+    # API 兼容模式下没有发布页,勾不到平台原生「笔记含AI合成内容」开关。
+    # AI 内容合规要求显式标识,所以宁可拒绝也不静默漏标。
+    if (ai_declaration or "none").strip().lower() == "ai_generated":
+        return False, "", ("AI 声明需要小红书发布页的原生开关,API 兼容模式无法勾选;"
+                           "请把该账号的发布通道切回浏览器模式后重试。")
 
     # 显式 API 兼容模式；失败后不切换到浏览器，避免一次任务被重复提交。
     try:
@@ -214,7 +222,10 @@ async def publish_xhs(mgr: BrowserManager, identity: Identity, storage_state_jso
         delay = 0
     timeout_handle = loop.call_later(delay, expire)
     try:
-        return await asyncio.shield(worker)
+        ok, url, error = await asyncio.shield(worker)
+        if ok and (ai_declaration or "none").strip().lower() == "ai_best_effort":
+            error = "warn:小红书 API 兼容模式无法添加原生 AI 声明，声明未确认；已按尽力策略发布，请到平台补标。"
+        return ok, url, error
     except asyncio.CancelledError:
         cancel_event.set()
         if submit_future is not None:

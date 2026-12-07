@@ -126,6 +126,23 @@ class IdentityModeTests(unittest.TestCase):
         self.assertFalse(main._platform_url_allowed(
             "xhs", "https://xiaohongshu.com.evil.example/"))
 
+    def test_bilibili_open_browser_url_requires_the_real_platform_host(self):
+        for url in (
+            "https://member.bilibili.com/platform/home",
+            "https://www.bilibili.com/video/BVfixture",
+            "https://space.bilibili.com/73",
+        ):
+            with self.subTest(url=url):
+                self.assertTrue(main._platform_url_allowed("bilibili", url))
+        for url in (
+            "https://bilibili.com.evil.example/",
+            "https://evilbilibili.com/",
+            "https://evil.example/?next=bilibili.com",
+            "https://www.douyin.com/",
+        ):
+            with self.subTest(url=url):
+                self.assertFalse(main._platform_url_allowed("bilibili", url))
+
     def test_xhs_open_page_ignores_transient_login_button_without_auth_evidence(self):
         class Locator:
             first = None
@@ -747,7 +764,12 @@ class IdentityModeTests(unittest.TestCase):
 
             async def open_headed(self, _identity):
                 self_outer.assertTrue(engine.inside)
-                return ContextStub()
+                self.context = ContextStub()
+                return self.context
+
+            async def close_context(self, _key):
+                self_outer.assertTrue(engine.inside)
+                await self.context.close()
 
         self_outer = self
         async def scenario():
@@ -821,6 +843,131 @@ class IdentityModeTests(unittest.TestCase):
             "https://www.xiaohongshu.com/explore/resident"])
         self.assertEqual(page.front_calls, 1)
         lease.close.assert_not_awaited()
+
+    def test_new_bilibili_browser_opens_creator_home(self):
+        with db.get_session() as session:
+            account = DouyinAccount(
+                nickname="bilibili-new", platform="bilibili",
+                identity_mode="native",
+                profile_dir=str(Path(self.tmp.name) / "bilibili-new"),
+            )
+            session.add(account)
+            session.commit()
+            session.refresh(account)
+            account_id = account.id
+
+        page = SimpleNamespace(
+            url="about:blank", goto=AsyncMock(),
+            wait_for_timeout=AsyncMock(),
+        )
+        context = SimpleNamespace(new_page=AsyncMock(return_value=page))
+        browser = SimpleNamespace(
+            identity_for=lambda account: Identity.from_account(
+                account, self.cfg.engine.profiles_dir, "DEFAULT_UA"),
+            open_headed=AsyncMock(return_value=context),
+            close_context=AsyncMock(),
+        )
+
+        async def scenario():
+            result = await main.open_account_browser(account_id)
+            try:
+                self.assertTrue(result["ok"])
+                self.assertIs(main.open_browsers[account_id].page, page)
+            finally:
+                await main.open_browsers[account_id].close()
+
+        try:
+            with patch.object(main, "browser", browser), \
+                    patch.object(main, "engine", None), \
+                    patch("app.main._opened_page_login_state",
+                          AsyncMock(return_value="unconfirmed")):
+                asyncio.run(scenario())
+        finally:
+            main.open_browsers.pop(account_id, None)
+
+        browser.open_headed.assert_awaited_once()
+        page.goto.assert_awaited_once_with(
+            "https://member.bilibili.com/platform/home",
+            wait_until="domcontentloaded", timeout=30000,
+        )
+        browser.close_context.assert_awaited_once_with(account_id)
+
+    def test_repeated_bilibili_browser_without_url_repairs_only_wrong_platform(self):
+        with db.get_session() as session:
+            account = DouyinAccount(
+                nickname="bilibili-resident", platform="bilibili",
+                identity_mode="native",
+                profile_dir=str(Path(self.tmp.name) / "bilibili-resident"),
+            )
+            session.add(account)
+            session.commit()
+            session.refresh(account)
+            account_id = account.id
+
+        browser = SimpleNamespace(
+            identity_for=lambda account: Identity.from_account(
+                account, self.cfg.engine.profiles_dir, "DEFAULT_UA"),
+            open_headed=AsyncMock(),
+        )
+        for current_url, should_navigate in (
+            ("https://www.douyin.com/", True),
+            ("https://member.bilibili.com/platform/home", False),
+            ("https://www.bilibili.com/video/BVfixture", False),
+            ("https://space.bilibili.com/73", False),
+        ):
+            with self.subTest(current_url=current_url):
+                page = SimpleNamespace(
+                    url=current_url, is_closed=lambda: False,
+                    goto=AsyncMock(), bring_to_front=AsyncMock(),
+                )
+                lease = SimpleNamespace(
+                    active=True, page=page, context=object(),
+                    close=AsyncMock(),
+                )
+                main.open_browsers[account_id] = lease
+                try:
+                    with patch.object(main, "browser", browser):
+                        result = asyncio.run(main.open_account_browser(account_id))
+                finally:
+                    main.open_browsers.pop(account_id, None)
+
+                self.assertTrue(result["ok"])
+                self.assertTrue(result["reused"])
+                if should_navigate:
+                    page.goto.assert_awaited_once_with(
+                        "https://member.bilibili.com/platform/home",
+                        wait_until="domcontentloaded", timeout=30000,
+                    )
+                else:
+                    page.goto.assert_not_awaited()
+                page.bring_to_front.assert_awaited_once()
+                lease.close.assert_not_awaited()
+        browser.open_headed.assert_not_awaited()
+
+    def test_open_browser_rejects_unknown_platform_without_opening_douyin(self):
+        with db.get_session() as session:
+            account = DouyinAccount(
+                nickname="unknown-platform", platform="unknown",
+                identity_mode="native",
+                profile_dir=str(Path(self.tmp.name) / "unknown-platform"),
+            )
+            session.add(account)
+            session.commit()
+            session.refresh(account)
+            account_id = account.id
+
+        browser = SimpleNamespace(
+            identity_for=lambda account: Identity.from_account(
+                account, self.cfg.engine.profiles_dir, "DEFAULT_UA"),
+            open_headed=AsyncMock(),
+        )
+        with patch.object(main, "browser", browser):
+            with self.assertRaises(main.HTTPException) as caught:
+                asyncio.run(main.open_account_browser(account_id))
+
+        self.assertEqual(caught.exception.status_code, 400)
+        browser.open_headed.assert_not_awaited()
+        self.assertNotIn(account_id, main.open_browsers)
 
     def test_manual_windows_for_different_accounts_do_not_share_lifetime_lock(self):
         account_ids = []

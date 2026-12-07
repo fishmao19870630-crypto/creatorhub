@@ -556,5 +556,139 @@ class XhsWebLoginIntegrationTests(unittest.IsolatedAsyncioTestCase):
         page.close.assert_awaited_once()
 
 
+class XhsCreatorIdentityTests(unittest.IsolatedAsyncioTestCase):
+    async def test_creator_response_requires_exact_self_endpoint_and_success(self):
+        from app.browser.login import _on_xhs_creator_identity
+        profile = {}
+        handler = _on_xhs_creator_identity(profile)
+        response = SimpleNamespace(status=200, json=AsyncMock(return_value={
+            "success": True, "data": {"userInfo": {
+                "nickname": "轻音漫行", "userId": "self-id", "avatar": "fixture-avatar"}}}))
+        for url in ("https://evil.example/api/galaxy/user/info",
+                    "https://creator.xiaohongshu.com/api/galaxy/user/info/other",
+                    "https://www.xiaohongshu.com/api/sns/web/v2/user/me"):
+            response.url = url
+            await handler(response)
+            self.assertEqual(profile, {})
+        response.url = "https://creator.xiaohongshu.com/api/galaxy/user/info"
+        await handler(response)
+        self.assertEqual(profile["nickname"], "轻音漫行")
+        self.assertEqual(profile["sec_uid"], "self-id")
+        self.assertEqual(profile["avatar"], "fixture-avatar")
+        profile.clear()
+        response.json.return_value = {"success": False, "data": {"nickname": "伪资料"}}
+        await handler(response)
+        self.assertEqual(profile, {})
+
+    async def test_creator_refresh_saves_only_api_proven_session(self):
+        from app.browser.login import fetch_xhs_creator_profile
+        for api_proven in (False, True):
+            handlers = {}
+            context = object()
+            page = SimpleNamespace(url="about:blank", context=context,
+                                   evaluate=AsyncMock(return_value={"nickname": "轻音漫行"}),
+                                   on=lambda event, handler: handlers.update({event: handler}),
+                                   remove_listener=MagicMock())
+            async def goto(url, **_kwargs):
+                page.url = url
+                if api_proven:
+                    await handlers["response"](SimpleNamespace(
+                        url="https://creator.xiaohongshu.com/api/galaxy/user/info",
+                        status=200, json=AsyncMock(return_value={
+                            "success": True, "data": {"nickname": "轻音漫行", "userId": "fixture-self"}})))
+            page.goto = goto
+            manager = SimpleNamespace(save_authenticated_session=AsyncMock(return_value=True),
+                                      xhs_interaction=SimpleNamespace(pause=AsyncMock()))
+            @asynccontextmanager
+            async def visible_page(_identity):
+                yield page
+            manager.visible_page = visible_page
+            identity = SimpleNamespace()
+            profile, error = await fetch_xhs_creator_profile(manager, identity)
+            self.assertEqual(profile["nickname"], "轻音漫行")
+            self.assertEqual(error, "")
+            if api_proven:
+                manager.save_authenticated_session.assert_awaited_once_with(
+                    identity, scope="creator", authenticated_user_id="fixture-self", context=context)
+            else:
+                manager.save_authenticated_session.assert_not_awaited()
+
+    async def test_creator_refresh_rejects_conflicting_or_unproven_known_identity(self):
+        from app.browser.login import fetch_xhs_creator_profile
+        for api_uid, dom_uid in (("different", ""), ("", "different"),
+                                 ("expected", "different"), ("", "")):
+            handlers = {}
+            page = SimpleNamespace(url="about:blank", context=object(),
+                                   evaluate=AsyncMock(return_value={
+                                       "nickname": "其他账号", "userId": dom_uid}),
+                                   on=lambda event, handler: handlers.update({event: handler}),
+                                   remove_listener=MagicMock())
+            async def goto(url, **_kwargs):
+                page.url = url
+                if api_uid:
+                    await handlers["response"](SimpleNamespace(
+                        url="https://creator.xiaohongshu.com/api/galaxy/user/info", status=200,
+                        json=AsyncMock(return_value={"success": True, "data": {
+                            "nickname": "其他账号", "userId": api_uid}})))
+            page.goto = goto
+            manager = SimpleNamespace(save_authenticated_session=AsyncMock(),
+                                      xhs_interaction=SimpleNamespace(pause=AsyncMock()))
+            @asynccontextmanager
+            async def visible_page(_identity):
+                yield page
+            manager.visible_page = visible_page
+            profile, error = await fetch_xhs_creator_profile(
+                manager, SimpleNamespace(session_user_id="expected"))
+            self.assertEqual(profile, {})
+            self.assertEqual(error, "creator_identity_conflict" if api_uid or dom_uid
+                             else "creator_identity_unavailable")
+            manager.save_authenticated_session.assert_not_awaited()
+
+    async def test_creator_parser_never_turns_arbitrary_author_into_self(self):
+        from app.platforms.xhs.creator_api import parse_creator_user
+        self.assertEqual(parse_creator_user(None), {})
+        self.assertEqual(parse_creator_user({"notes": [{"user": {"nickname": "其他作者"}}]})["nickname"], "")
+        for nickname in ("小红书账号", "创作服务平台", "登录"):
+            self.assertEqual(parse_creator_user({"nickname": nickname})["nickname"], "")
+        self.assertEqual(parse_creator_user({"nickname": ["非文本"]})["nickname"], "")
+
+    async def test_dom_rejects_login_and_generic_name(self):
+        from app.browser.login import _xhs_creator_page_identity
+        page = SimpleNamespace(url="https://creator.xiaohongshu.com/login",
+                               evaluate=AsyncMock(return_value={"nickname": "小红书账号"}))
+        self.assertEqual(await _xhs_creator_page_identity(page), {})
+        page.evaluate.assert_not_awaited()
+        page.url = "https://creator.xiaohongshu.com/new/home"
+        result = await _xhs_creator_page_identity(page)
+        self.assertEqual(result["nickname"], "")
+        self.assertEqual(result["sec_uid"], "")
+
+    async def test_creator_login_saves_observed_profile_without_web_session(self):
+        from app.browser.login import interactive_xhs_creator_login
+        page = SimpleNamespace(url="about:blank", is_closed=lambda: False,
+                               bring_to_front=AsyncMock(), on=MagicMock(),
+                               remove_listener=MagicMock(), evaluate=AsyncMock(return_value={
+                                   "nickname": "轻音漫行", "avatar": "fixture-avatar"}))
+        async def goto(*_args, **_kwargs):
+            page.url = "https://creator.xiaohongshu.com/new/home"
+        page.goto = AsyncMock(side_effect=goto)
+        context = SimpleNamespace(cookies=AsyncMock(return_value=[{
+            "name": "galaxy_creator_session_id", "value": "fixture"}]),
+            storage_state=AsyncMock(return_value={"cookies": []}))
+        manager = SimpleNamespace(context_for=AsyncMock(return_value=context),
+                                  xhs_interaction=SimpleNamespace(pause=AsyncMock()))
+        @asynccontextmanager
+        async def visible_page(_identity):
+            yield page
+        manager.visible_page = visible_page
+        identity = SimpleNamespace()
+        ok, state, nickname = await interactive_xhs_creator_login(manager, identity)
+        self.assertTrue(ok)
+        self.assertEqual(nickname, "轻音漫行")
+        self.assertEqual(identity.observed_login_profile["avatar"], "fixture-avatar")
+        self.assertFalse(identity.observed_login_profile.get("sec_uid"))
+        page.remove_listener.assert_called_once()
+
+
 if __name__ == "__main__":
     unittest.main()

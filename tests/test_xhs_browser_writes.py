@@ -338,10 +338,10 @@ class _Interaction:
         self.pause = AsyncMock()
         self.scroll_step = AsyncMock(return_value=500)
 
-    async def _type_short(self, locator, text):
+    async def _type_short(self, locator, text, *, field="text"):
         locator.value = text
 
-    async def _insert_long(self, locator, text, *, page):
+    async def _insert_long(self, locator, text, *, page, field="text"):
         locator.value = text
 
     async def _click_visible(self, locator, **_kwargs):
@@ -384,14 +384,138 @@ class XhsBrowserWriteTests(unittest.TestCase):
             on_submit.assert_awaited_once_with()
             self.assertEqual(page.file_input.files, [media_path])
             manager.xhs_interaction.type_short.assert_awaited_once_with(
-                page.title, "露营标题")
-            manager.xhs_interaction.insert_long.assert_awaited_once()
+                page.title, "露营标题", field="title")
+            manager.xhs_interaction.insert_long.assert_awaited_once_with(
+                page.body, "这是一段正文", page=page, field="body")
             self.assertEqual(manager.visible_leases, 1)
 
         with tempfile.TemporaryDirectory() as tmp:
             media = Path(tmp) / "one.jpg"
             media.write_bytes(b"fixture")
             asyncio.run(scenario(str(media)))
+
+    def test_ai_declaration_policy_preserves_strict_and_best_effort(self):
+        from app.platforms.xhs.browser_writes import publish_xhs_browser
+        from app.platforms import declaration
+
+        async def scenario(media_path):
+            for policy, confirmed in (("ai_generated", False), ("ai_best_effort", False),
+                                      ("ai_best_effort", True)):
+                page = _Page()
+                manager = _Manager(page)
+                with patch.object(declaration, "apply_ai_declaration",
+                                  AsyncMock(return_value=confirmed)) as apply:
+                    outcome = await publish_xhs_browser(
+                        manager, self._identity(Path(media_path).parent), "images",
+                        "露营标题", "正文", [], [media_path], ai_declaration=policy)
+                apply.assert_awaited_once_with(page, "xhs")
+                if policy == "ai_generated":
+                    self.assertEqual(outcome.status, "failed")
+                    self.assertEqual(page.publish.click_count, 0)
+                    self.assertIn("未点击发布按钮", outcome.error)
+                else:
+                    self.assertEqual(outcome.status, "success")
+                    self.assertEqual(page.publish.click_count, 1)
+                    self.assertEqual(outcome.legacy()[2].startswith("warn:"), not confirmed)
+                    if not confirmed:
+                        self.assertIn("未能确认", outcome.error)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            media = Path(tmp) / "one.jpg"
+            media.write_bytes(b"fixture")
+            asyncio.run(scenario(str(media)))
+
+    def test_publish_rejects_oversized_title_body_and_topic_combination_before_page(self):
+        from app.platforms.xhs.browser_writes import publish_xhs_browser
+
+        async def scenario(media_path):
+            for title, body, topics, field in (
+                    ("题" * 21, "正文", [], "标题"),
+                    ("标题", "文" * 1001, [], "正文"),
+                    ("标题", "文" * 999, ["话题"], "正文")):
+                with self.subTest(field=field, topics=topics):
+                    page = _Page()
+                    manager = _Manager(page)
+                    outcome = await publish_xhs_browser(
+                        manager, self._identity(Path(media_path).parent), "images",
+                        title, body, topics, [media_path])
+                    self.assertEqual(outcome.status, "failed")
+                    self.assertIn("字段=" + field, outcome.error)
+                    self.assertIn("未截断文案", outcome.error)
+                    self.assertEqual(manager.visible_leases, 0)
+                    manager.xhs_interaction.type_short.assert_not_awaited()
+                    manager.xhs_interaction.insert_long.assert_not_awaited()
+                    self.assertEqual(page.publish.click_count, 0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            media = Path(tmp) / "one.jpg"
+            media.write_bytes(b"fixture")
+            asyncio.run(scenario(str(media)))
+
+    def test_publish_preserves_intended_spaces_and_trailing_body_lines(self):
+        from app.platforms.xhs.browser_writes import publish_xhs_browser
+
+        async def scenario(media_path):
+            page = _Page()
+            manager = _Manager(page)
+            title = " 标题 "
+            body = " 首段\n第二段\n\n"
+            outcome = await publish_xhs_browser(
+                manager, self._identity(Path(media_path).parent), "images",
+                title, body, [], [media_path])
+            self.assertEqual(outcome.status, "success")
+            manager.xhs_interaction.type_short.assert_awaited_once_with(
+                page.title, title, field="title")
+            manager.xhs_interaction.insert_long.assert_awaited_once_with(
+                page.body, body, page=page, field="body")
+            self.assertEqual(page.title.value, title)
+            self.assertEqual(page.body.value, body)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            media = Path(tmp) / "one.jpg"
+            media.write_bytes(b"fixture")
+            asyncio.run(scenario(str(media)))
+
+    def test_publish_text_verification_failure_is_field_specific_and_never_submits(self):
+        from app.browser.xhs_interaction import XhsInteractionPolicy
+        from app.platforms.xhs.browser_writes import publish_xhs_browser
+
+        async def scenario(media_path, failing_field):
+            page = _Page()
+            manager = _Manager(page)
+            on_submit = AsyncMock()
+            policy = XhsInteractionPolicy(sleep=AsyncMock())
+
+            async def verify(locator, text, *, field="text", **_kwargs):
+                locator.input_value = AsyncMock(return_value=text[:-1])
+                await policy._verify_text(locator, text, field=field)
+
+            if failing_field == "title":
+                manager.xhs_interaction.type_short.side_effect = verify
+            else:
+                manager.xhs_interaction.insert_long.side_effect = verify
+            outcome = await publish_xhs_browser(
+                manager, self._identity(Path(media_path).parent), "images",
+                "脱敏标题", "首段\n第二段", ["露营", "生活"], [media_path],
+                on_submit=on_submit)
+            self.assertEqual(outcome.status, "failed")
+            self.assertIn("字段=" + ("标题" if failing_field == "title" else "正文"), outcome.error)
+            self.assertIn("首差异位置=", outcome.error)
+            self.assertNotIn("脱敏标题", outcome.error)
+            self.assertNotIn("第二段", outcome.error)
+            self.assertNotIn("露营", outcome.error)
+            self.assertEqual(page.publish.click_count, 0)
+            on_submit.assert_not_awaited()
+            if failing_field == "body":
+                manager.xhs_interaction.insert_long.assert_awaited_once_with(
+                    page.body, "首段\n第二段\n#露营 #生活", page=page, field="body")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            media = Path(tmp) / "one.jpg"
+            media.write_bytes(b"fixture")
+            for field in ("title", "body"):
+                with self.subTest(field=field):
+                    asyncio.run(scenario(str(media), field))
 
     def test_disconnect_after_submit_is_uncertain_and_never_resubmits(self):
         from app.platforms.xhs.browser_writes import publish_xhs_browser

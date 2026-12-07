@@ -221,8 +221,14 @@ def test_tiktok_ui_exposes_supported_features_and_video_publish():
     assert 'class="navitem dy-only" data-tab="danmaku"' in html
     assert 'class="navitem pub-only" data-tab="publish"' in html
     for tab in ("monitors", "comments"):
-        assert f'class="navitem notsh-only" data-tab="{tab}"' in html
-        assert f'class="navitem notsh-only tk-hide" data-tab="{tab}"' not in html
+        import re
+        match = re.search(r'<button class="([^"]*)" data-tab="' + tab + r'"', html)
+        assert match is not None
+        classes = set(match.group(1).split())
+        assert {"navitem", "notsh-only"}.issubset(classes)
+        assert "tk-hide" not in classes
+        if tab == "monitors":
+            assert "bili-hide" in classes  # B站能力限制不能因TikTok可用而移除
     assert 'class="navitem notsh-only tk-hide" data-tab="autocomment"' in html
     assert 'class="navitem tk-hide" data-tab="hub"' not in html
     assert 'TikTok 用户搜索与互动' in html
@@ -295,7 +301,8 @@ def test_tiktok_headed_context_is_registered_for_background_reuse():
                 on=lambda event, callback: close_handlers.append(callback)
                 if event == "close" else None)
             manager._launch_persistent = AsyncMock(return_value=context)
-            manager.close_context = AsyncMock()
+            # 本地会话保护在锁内关闭旧上下文，避免再次获取同一把锁。
+            manager._close_key_unlocked = AsyncMock()
             manager.effective_browser_backend = lambda _identity: "local"
             manager.proxy_signature = lambda _proxy: "proxy-signature"
             manager._context_signature = lambda *_args: "context-signature"
@@ -314,7 +321,7 @@ def test_tiktok_headed_context_is_registered_for_background_reuse():
             assert manager._contexts[identity.key] is context
             assert manager._proxy_signature_by_key[identity.key] == "context-signature"
             assert manager._backend_by_key[identity.key] == "patchright"
-            manager.close_context.assert_awaited_once_with(identity.key)
+            manager._close_key_unlocked.assert_awaited_once_with(identity.key)
             assert close_handlers
             close_handlers[-1]()
             assert identity.key not in manager._contexts

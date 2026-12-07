@@ -7,8 +7,15 @@ from urllib.parse import quote, quote_plus, urlsplit
 from fastapi import HTTPException
 
 MASK = "********"
+_EVENT_FIELDS = {"event_publish", "event_human", "event_interactions",
+                 "interaction_comments", "interaction_replies",
+                 "interaction_followers", "interaction_likes"}
 _PUBLIC = {"bark": {"server"}, "dingtalk": {"keyword"},
-           "telegram": {"chat_id", "api_base"}}
+           "telegram": {"chat_id", "api_base"},
+           "smtp": {"host", "port", "security", "secure", "timeout", "to",
+                    "source_env_file", "password_env"}}
+for _fields in _PUBLIC.values():
+    _fields.update(_EVENT_FIELDS)
 
 
 def parse_config(raw: str) -> dict:

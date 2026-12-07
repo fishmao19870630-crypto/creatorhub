@@ -61,6 +61,7 @@ from ..platforms.kuaishou import (parse_ks_feed, parse_ks_comment,
 from ..platforms.channels import (parse_channels_feed, parse_channels_comment,
                    flatten_channels_comments, parse_self_user as parse_channels_self_user,
                    publish_channels)
+from ..platforms.bilibili import publish_bilibili
 from ..platforms.tiktok import (TikTokNativeClient, parse_tiktok_aweme,
                                 parse_tiktok_comment, publish_tiktok,
                                 tiktok_display_text)
@@ -73,6 +74,7 @@ from ..models import (ContentRecord, CommentRecord, CommentRule, CommentTask,
                        FollowEdge, DmConversation, AccountWork, AccountStatSnapshot,
                        KeywordCollectionJob)
 from ..notifier import notify_all
+from ..notification_events import observe_count, schedule_event, schedule_flush
 from ..operations import record_account_operation
 from ..netfp import probe_ip_region
 from ..risk import (
@@ -815,6 +817,7 @@ class MonitorEngine:
                 if maintenance_due:
                     # 秒级读取不连带加速重试、保活或写操作队列；异常也保留等待。
                     next_maintenance_at = time.monotonic() + 15
+                    schedule_flush()
                     self._prune_risk_events_if_due(datetime.utcnow())
                     await self._collect_idle_browser_sessions(time.time())
                 await self._scan_once()
@@ -1342,6 +1345,47 @@ class MonitorEngine:
                     u, err = await fetch_ks_self_profile(self.browser, identity)
                 elif platform == "shipinhao":
                     u, err = await fetch_channels_self_profile(self.browser, identity)
+                elif platform == "bilibili":
+                    # B站 只认自己的 nav 登录态；绝不能落到抖音的 self 探测上
+                    # (那会让刚扫码登录的账号被判成登录态失效)。
+                    from ..platforms.bilibili.api import BiliApiError, BiliClient
+                    from ..platforms.bilibili.qrlogin import cookies_dict
+                    from ..platforms.bilibili.works import bilibili_account_uid, verify_bilibili_identity
+                    with get_session() as session:
+                        acc_row = session.get(DouyinAccount, aid)
+                        if not acc_row or acc_row.platform != "bilibili":
+                            return {"ok": False, "error": "账号不存在或平台不匹配"}
+                        expected_uid = bilibili_account_uid(acc_row)
+                        cookies = cookies_dict(acc_row.cookie or state or creator_state)
+                    if not cookies.get("SESSDATA"):
+                        u, err = {}, "logged_out"
+                    else:
+                        try:
+                            async with BiliClient(
+                                    cookies, proxy=proxy,
+                                    timeout=self.cfg.engine.request_timeout_seconds) as cli:
+                                nav = await cli.nav_info()
+                                identity_error = await verify_bilibili_identity(
+                                    cli, expected_uid, nav=nav)
+                            if identity_error:
+                                if identity_error.startswith("auth:logged_out:"):
+                                    u, err = {}, "logged_out"
+                                else:
+                                    failure = BiliApiError(identity_error)
+                                    self.risk.record_failure(aid, OperationKind.READ_LIGHT, failure)
+                                    return {"ok": False, "indeterminate": True, "error": str(failure)}
+                            else:
+                                u = {"mid": str(nav["mid"]),
+                                     "uname": str(nav.get("uname") or ""),
+                                     "face": str(nav.get("face") or "")}
+                                err = ""
+                        except BiliApiError as exc:
+                            if exc.category == "auth":
+                                u, err = {}, "logged_out"
+                            else:
+                                self.risk.record_failure(
+                                    aid, OperationKind.READ_LIGHT, exc)
+                                return {"ok": False, "error": str(exc)}
                 elif platform == "tiktok":
                     # TikTok must be checked against its own authenticated home
                     # hydration. Falling through to Douyin's /user/self probe
@@ -1372,6 +1416,15 @@ class MonitorEngine:
                     parsed = parse_ks_self_user(u)
                 elif platform == "shipinhao":
                     parsed = parse_channels_self_user(u)
+                elif platform == "bilibili":
+                    parsed = {
+                        "nickname": u.get("uname") or "",
+                        "sec_uid": u.get("mid") or "",
+                        "douyin_id": u.get("mid") or "",
+                        "avatar": u.get("face") or "",
+                        "follower_count": 0,
+                        "aweme_count": 0,
+                    }
                 elif platform == "tiktok":
                     parsed = {
                         "nickname": u.get("nickname") or "",
@@ -1590,7 +1643,8 @@ class MonitorEngine:
                 with get_session() as s:
                     chans = s.exec(select(NotificationChannel)
                                    .where(NotificationChannel.enabled == True)).all()  # noqa: E712
-                    channels = [{"type": c.type, "config": _loads(c.config)} for c in chans]
+                    channels = [{"type": c.type, "config": _loads(c.config)} for c in chans
+                                if c.type != "smtp"]
                 for title, body in alerts:
                     if channels:
                         await notify_all(channels, title, body)
@@ -1615,7 +1669,24 @@ class MonitorEngine:
                 snap.total_like = sum((w.get("like_count") or 0) for w in items)
                 snap.total_comment = sum((w.get("comment_count") or 0) for w in items)
                 snap.total_play = sum((w.get("play_count") or 0) for w in items)
+            new_fans, new_likes = snap.follower_count, snap.total_like
             s.add(snap); s.commit()
+        for subtype, label, new, valid in (
+                ("followers", "粉丝", new_fans, True),
+                ("likes", "作品点赞合计", new_likes, bool(items))):
+            try:
+                change = observe_count(f"{platform}:{account_id}:{subtype}", new) if valid else None
+            except Exception:
+                log.warning("数量通知基线暂不可用")
+                continue
+            if change:
+                old, revision = change
+                schedule_event(f"stat:{platform}:{account_id}:{subtype}:{revision}",
+                               f"{label}数量增加（快照差值）",
+                               f"本次检测 {new}，上次快照 {old}，净增 {new - old}。\n"
+                               "这是采集范围内数量快照变化，不代表逐人新增事件、发生时间或实时提醒。",
+                               category="interactions", subtype=subtype,
+                               platform=platform, account_id=account_id)
 
     def _due(self, last_scan_at, interval_seconds, *, key: str = "") -> bool:
         deadline = periodic_deadline(last_scan_at, interval_seconds, key=key,
@@ -2838,6 +2909,11 @@ class MonitorEngine:
             acc = s.get(DouyinAccount, account_id)
             if not acc:
                 return {"ok": False, "error": "账号不存在"}
+            if acc.platform != platform:
+                return {"ok": False, "error": "账号与作品平台不匹配"}
+            bili_cookie = acc.cookie or ""
+            from ..platforms.bilibili.works import bilibili_account_uid
+            bili_uid = bilibili_account_uid(acc) if platform == "bilibili" else ""
             if acc.status == "invalid":
                 return {"ok": False, "error": "账号登录态已失效"}
             if self._proxy_bad(acc):
@@ -2849,11 +2925,12 @@ class MonitorEngine:
             dy_transport = (resolve_transport(
                 self.cfg, "douyin", "own_work_comments", acc)
                 if platform == "douyin" else None)
-            identity = (None if dy_transport and
-                        dy_transport["effective_mode"] == "api"
+            identity = (None if platform == "bilibili" or (dy_transport and
+                        dy_transport["effective_mode"] == "api")
                         else self.browser.identity_for(acc))
             direct_environment = douyin_client_environment(acc)
             known = set(s.exec(select(CommentRecord.comment_id).where(
+                CommentRecord.platform == platform,
                 CommentRecord.watch_id == 0,
                 CommentRecord.aweme_id == item_id)).all())
         fresh: list = []
@@ -2936,6 +3013,30 @@ class MonitorEngine:
                 fresh = [c for c in (parse_channels_comment(rc)
                                      for rc in flatten_channels_comments(raw))
                          if c and c["comment_id"] not in known]
+            elif platform == "bilibili":
+                from ..platforms.bilibili.api import BiliApiError, BiliClient, parse_comment as parse_bili_comment
+                from ..platforms.bilibili.qrlogin import cookies_dict
+                from ..platforms.bilibili.works import verify_bilibili_identity
+
+                source = configured_mode = "api"
+                cookies = cookies_dict(bili_cookie)
+                if not cookies.get("SESSDATA"):
+                    raise BiliApiError("B站登录凭据缺失", -101)
+                async with BiliClient(cookies, ua=ua, proxy=proxy,
+                                      timeout=self.cfg.engine.request_timeout_seconds) as client:
+                    nav = await client.nav_info()
+                    identity_error = await verify_bilibili_identity(client, bili_uid, nav=nav)
+                    if identity_error:
+                        raise BiliApiError(identity_error, -101 if identity_error.startswith("auth:logged_out:") else None)
+                    video = await client.video_info(item_id)
+                    aid = str(video.get("aid") or "")
+                    if not aid.isdigit() or int(aid) <= 0:
+                        raise BiliApiError("B站作品响应缺少有效aid")
+                    if str(video.get("owner_mid") or "") != bili_uid:
+                        raise BiliApiError("B站作品作者与原账号UID不一致")
+                    raw = await client.comments(aid, max_pages=3)
+                fresh = [c for c in (parse_bili_comment(row, aweme_id=item_id) for row in raw)
+                         if c.get("comment_id") and c["comment_id"] not in known]
             elif platform == "tiktok":
                 source = configured_mode = "browser"
                 raw, err = await fetch_tiktok_comments(
@@ -2955,9 +3056,13 @@ class MonitorEngine:
         except XhsApiError as e:
             error = e
         except Exception as e:
+            if platform == "bilibili":
+                from ..platforms.bilibili.api import BiliApiError
+                if not isinstance(e, BiliApiError):
+                    e = BiliApiError("B站本账号作品评论读取失败")
             log.warning("本账号作品评论抓取失败 %s/%s: %s", platform, item_id, e)
             category, _signal = classify_platform_error(e)
-            error = (e if category in {
+            error = (e if platform == "bilibili" or category in {
                 RiskCategory.RISK, RiskCategory.AUTH, RiskCategory.NETWORK
             } else repr(e))
             return {"ok": False, "fetched": 0, "added": 0,
@@ -2971,6 +3076,7 @@ class MonitorEngine:
                 if not cid:
                     continue
                 exists = s.exec(select(CommentRecord).where(
+                    CommentRecord.platform == platform,
                     CommentRecord.watch_id == 0,
                     CommentRecord.aweme_id == item_id,
                     CommentRecord.comment_id == cid)).first()
@@ -3071,6 +3177,7 @@ class MonitorEngine:
             xsec_token = w.xsec_token or ""
             name = w.title or aweme_id or (sec_uid[:12] if sec_uid else "watch")
             state = creator_state = proxy = ""
+            bili_cookie = ""
             ua = self.cfg.engine.user_agent
             identity = self.browser.anon_identity()
             has_creator = False
@@ -3101,6 +3208,7 @@ class MonitorEngine:
                             s.add(w2); s.commit()
                         return {"ok": False, "new_comments": 0, "error": msg, "skipped": True}
                     state = acc.storage_state or acc.creator_storage_state or ""
+                    bili_cookie = acc.cookie or ""
                     creator_state = acc.creator_storage_state or ""
                     ua = acc.ua or self.cfg.engine.user_agent
                     proxy = acc.proxy or ""
@@ -3135,6 +3243,15 @@ class MonitorEngine:
         error = ""
         total_new = 0
         author = None
+        if platform == "bilibili" and not bili_cookie:
+            msg = "B站评论监控需要一个已扫码登录的 B站账号"
+            with get_session() as s:
+                w = s.get(CommentWatch, watch_id)
+                if w:
+                    w.last_scan_at = datetime.utcnow()
+                    w.last_error = msg
+                    s.add(w); s.commit()
+            return {"ok": False, "new_comments": 0, "error": msg}
         if platform == "xhs" and not state:
             msg = "小红书评论监控需要绑定一个已登录的小红书账号(笔记页需登录)"
             with get_session() as s:
@@ -3145,7 +3262,11 @@ class MonitorEngine:
                     s.add(w); s.commit()
             return {"ok": False, "new_comments": 0, "error": msg}
         try:
-            if platform == "xhs" and kind == "user":
+            if platform == "bilibili":
+                total_new, author = await self._cw_bilibili(
+                    watch_id, bili_cookie, kind, aweme_id, sec_uid, name, first_scan,
+                    proxy=proxy, ua=ua)
+            elif platform == "xhs" and kind == "user":
                 total_new, author = await self._cw_xhs_creator(
                     watch_id, identity, state, sec_uid,
                     xsec_token, name, first_scan, proxy)
@@ -3218,7 +3339,9 @@ class MonitorEngine:
             s.commit()
         newer = [c for c in fresh if c["create_time"] > prev_max]
         if not first_scan and newer:
-            await self._notify_comments(name, work_desc, newer)
+            await self._notify_comments(name, work_desc, newer,
+                                        platform=platform, watch_id=watch_id,
+                                        aweme_id=aweme_id)
         return len(fresh)
 
     def _comment_watch_settings(self, watch_id: int) -> dict:
@@ -3233,6 +3356,63 @@ class MonitorEngine:
                 "max_scrolls": ((watch.max_scrolls if watch else 0)
                                 or cfg.comment_max_scrolls),
             }
+
+    async def _cw_bilibili(self, watch_id, cookie_json, kind, aweme_id, sec_uid,
+                           name, first_scan, proxy="", ua=""):
+        """B站 评论监控:单条视频(BV 号)或 UP 主近期投稿。
+
+        全程走 Web API(WBI 签名),不打开浏览器:作品列表 -> 评论列表 -> 入库。
+        返回 (新增评论数, 作者信息)；作者信息用于回填监控标题/头像。
+        """
+        from ..platforms.bilibili.api import BiliApiError, BiliClient, parse_comment
+        from ..platforms.bilibili.qrlogin import cookies_dict
+
+        cookies = cookies_dict(cookie_json)
+        if not cookies.get("SESSDATA"):
+            raise BiliApiError("B站 账号登录态无效,请重新扫码登录")
+        settings = self._comment_watch_settings(watch_id)
+        pages = max(1, min(10, int(settings["max_scrolls"] or 3)))
+        limit = max(1, min(50, int(settings["recent_works"] or 20)))
+        total = 0
+        author = None
+        client = BiliClient(cookies, ua=ua, proxy=proxy,
+                            timeout=self.cfg.engine.request_timeout_seconds)
+        async with client:
+            if kind == "user":
+                works = await client.user_videos(
+                    str(sec_uid or ""), limit=limit, days=int(settings["recent_days"] or 0))
+            else:
+                info = await client.video_info(aweme_id)
+                works = [{"bvid": aweme_id, "aid": info.get("aid") or "",
+                          "title": info.get("title") or ""}]
+                if info.get("owner"):
+                    author = {"nickname": info["owner"]}
+            for work in works:
+                bvid = str(work.get("bvid") or "")
+                if not bvid:
+                    continue
+                aid = str(work.get("aid") or "")
+                if not aid:
+                    aid = str((await client.video_info(bvid)).get("aid") or "")
+                if not aid:
+                    continue
+                with get_session() as s:
+                    known = set(s.exec(select(CommentRecord.comment_id)
+                                       .where(CommentRecord.watch_id == watch_id)
+                                       .where(CommentRecord.aweme_id == bvid)).all())
+                raw = await client.comments(aid, max_pages=pages)
+                fresh = []
+                for row in raw:
+                    item = parse_comment(row, aweme_id=bvid)
+                    cid = item.get("comment_id") or ""
+                    if not cid or cid in known:
+                        continue
+                    known.add(cid)
+                    fresh.append(item)
+                total += await self._ingest(watch_id, bvid, fresh, name,
+                                            work.get("title") or "", first_scan,
+                                            platform="bilibili")
+        return total, author
 
     async def _cw_video(self, watch_id, identity, aweme_id, name, first_scan,
                         api_client=None, work_desc=""):
@@ -3477,7 +3657,8 @@ class MonitorEngine:
             s.commit()
         newer = [c for c in fresh if c["create_time"] > prev_max]
         if not first_scan and newer:
-            await self._notify_comments(name, "(创作中心)", newer)
+            await self._notify_comments(name, "(创作中心)", newer,
+                                        platform="douyin", watch_id=watch_id)
         return len(fresh), None
 
     # ── 小红书评论监控(浏览器优先，签名 API 仅显式兼容)──
@@ -3711,13 +3892,65 @@ class MonitorEngine:
                 async with self._operation_guard(
                         account_id, OperationKind.PUBLISH,
                         fallback_key=f"pub:{task_id}"):
-                    return await self._publish_task_locked(task_id)
+                    result = await self._publish_task_locked(task_id)
+                    if not result.get("ok"):
+                        with get_session() as session:
+                            row = session.get(PublishTask, task_id)
+                            if row and row.status in {"pending", "failed"}:
+                                schedule_event(
+                                    f"publish:{task_id}:{row.status}",
+                                    "发布已延期，等待条件恢复" if row.status == "pending" else "发布失败",
+                                    f"任务 {task_id}：{row.error or result.get('error') or '未执行发布'}",
+                                    category="publish", platform=row.platform,
+                                    account_id=row.account_id)
+                    return result
         except AccountUnavailableError:
             return self._fail_missing_account_task(PublishTask, task_id)
         finally:
             self._publishing.discard(task_id)
 
+    async def _publish_bilibili_locked(self, task_id: int) -> dict:
+        """B站发布：走 biliup CLI，独立于浏览器/指纹管线。"""
+        with get_session() as s:
+            t = s.get(PublishTask, task_id)
+            if not t:
+                return {"ok": False, "error": "任务不存在"}
+            if t.status not in ("pending", "failed"):
+                return {"ok": False, "error": f"任务状态为 {t.status}"}
+            if t.scheduled_at and not t.scheduled_at_is_utc:
+                return {"ok": False, "error": "请先编辑并确认预约时区，再执行发布"}
+            acc = s.get(DouyinAccount, t.account_id) if t.account_id else None
+            if not acc:
+                t.status = "failed"; t.error = "绑定账号不存在(可能已删除/重登成新号)"
+                s.add(t); s.commit()
+                return {"ok": False, "error": "account_missing"}
+            cookie_text = (acc.cookie or "").strip()
+            if not cookie_text:
+                self._defer_row(t, "该B站账号未导入 biliup cookie，请重新登录", fallback_seconds=900)
+                s.add(t); s.commit()
+                return {"ok": False, "error": "account_cookie_missing"}
+            title, desc, topics = t.title, t.desc, t.topics
+            # 原样分发显式策略；ai_best_effort 不转换为严格的 ai_generated。
+            ai_decl = (getattr(t, "ai_declaration", "none") or "none").strip().lower()
+            files = _loads_list(t.media_json)
+            t.status = "publishing"; t.error = ""
+            self._clear_row_block(t)
+            s.add(t); s.commit()
+        try:
+            ok, url, err = await publish_bilibili(
+                cookie_text, title, desc, files, topics=topics,
+                ai_declaration=ai_decl)
+        except Exception as e:  # noqa: BLE001
+            ok, url, err = False, "", f"发布异常: {e!r}"
+        return await self._finish_publish(task_id, ok, url, err, platform="bilibili")
+
     async def _publish_task_locked(self, task_id: int) -> dict:
+        # B站走 biliup CLI，先于浏览器环境/指纹检查分流
+        with get_session() as s:
+            _pre = s.get(PublishTask, task_id)
+            _pre_platform = _pre.platform if _pre else None
+        if _pre_platform == "bilibili":
+            return await self._publish_bilibili_locked(task_id)
         with get_session() as s:
             t = s.get(PublishTask, task_id)
             if not t:
@@ -3778,11 +4011,14 @@ class MonitorEngine:
             identity = (None if dy_publish_transport and
                         dy_publish_transport["effective_mode"] == "unavailable"
                         else self.browser.identity_for(acc))
+            account_id = t.account_id
             media_type, title, desc, topics = t.media_type, t.title, t.desc, t.topics
             visibility, allow_save = t.visibility, t.allow_save
             allow_comment = getattr(t, "allow_comment", True)
             allow_duet = getattr(t, "allow_duet", True)
             allow_stitch = getattr(t, "allow_stitch", True)
+            # 原样分发显式策略；ai_best_effort 不转换为严格的 ai_generated。
+            ai_decl = (getattr(t, "ai_declaration", "none") or "none").strip().lower()
             location = getattr(t, "location", "") or ""
             platform = t.platform
             files = _loads_list(t.media_json)
@@ -3806,7 +4042,8 @@ class MonitorEngine:
                                                       media_type, title, desc, files,
                                                       topics=topics, headed=True,
                                                       visibility=visibility,
-                                                      allow_save=allow_save)
+                                                      allow_save=allow_save,
+                                                      ai_declaration=ai_decl)
             except Exception as e:
                 ok, url, err = False, "", f"发布异常: {e!r}"
             return await self._finish_publish(task_id, ok, url, err, platform="kuaishou")
@@ -3820,7 +4057,8 @@ class MonitorEngine:
                 ok, url, err = await publish_channels(self.browser, identity, state,
                                                       media_type, title, desc, files,
                                                       topics=topics, headed=True,
-                                                      location=location)
+                                                      location=location,
+                                                      ai_declaration=ai_decl)
             except Exception as e:
                 ok, url, err = False, "", f"发布异常: {e!r}"
             return await self._finish_publish(task_id, ok, url, err, platform="shipinhao")
@@ -3834,7 +4072,9 @@ class MonitorEngine:
                 ok, url, err = await publish_douyin(self.browser, identity, state,
                                                     media_type, title, desc, files,
                                                     topics=topics, visibility=visibility,
-                                                    allow_save=allow_save, headed=True)
+                                                    allow_save=allow_save, headed=True,
+                                                    ai_declaration=ai_decl,
+                                                    account_id=account_id, task_id=task_id)
             except Exception as e:
                 ok, url, err = False, "", f"发布异常: {e!r}"
             return await self._finish_publish(task_id, ok, url, err, platform="douyin")
@@ -3875,6 +4115,7 @@ class MonitorEngine:
                                              headed=True,
                                              mode=xhs_mode,
                                              visibility=visibility,
+                                             ai_declaration=ai_decl,
                                              preserve_error=True,
                                              on_submit=(
                                                  lambda: self._mark_write_submit(
@@ -3888,6 +4129,12 @@ class MonitorEngine:
         return await self._finish_publish(task_id, ok, url, err)
 
     async def _finish_publish(self, task_id, ok, url, err, platform="xhs") -> dict:
+        # 人工确认的完成结果优先于迟到的浏览器回执，不能回退或重复通知。
+        with get_session() as session:
+            completed = session.get(PublishTask, task_id)
+            if completed and completed.status == "done":
+                return {"ok": True, "url": completed.result_url or "",
+                        "error": completed.error or ""}
         platform_error = err
         # Keep structured failures through risk classification, then persist
         # and return only text (never exception objects or raw response data).
@@ -3929,23 +4176,26 @@ class MonitorEngine:
                 else:
                     t.status = "failed"
                 t.result_url = url or t.result_url
-                t.error = "" if ok else err
+                # 成功但带 warn: 前缀的(如 AI 声明未勾上)保留提示,不要清空
+                t.error = ("" if not str(err).startswith("warn:")
+                           else str(err)) if ok else err
                 s.add(t); s.commit()
         if ok and account_id:
             self.risk.record_success(account_id, OperationKind.PUBLISH)
-        if ok:
-            try:
-                with get_session() as s:
-                    chans = s.exec(select(NotificationChannel)
-                                   .where(NotificationChannel.enabled == True)).all()  # noqa: E712
-                    channels = [{"type": c.type, "config": _loads(c.config)} for c in chans]
-                if channels:
-                    pname = {"kuaishou": "快手", "douyin": "抖音",
-                             "shipinhao": "视频号", "tiktok": "TikTok"}.get(
-                                 platform, "小红书")
-                    await notify_all(channels, f"{pname}发布成功", url or "已发布一条作品")
-            except Exception:
-                pass
+        with get_session() as s:
+            finished = s.get(PublishTask, task_id)
+            status = finished.status if finished else "failed"
+            actual_platform = finished.platform if finished else platform
+        labels = {"done": "发布成功", "uncertain": "发布结果待人工核对",
+                  "failed": "发布失败", "pending": "发布已延期，等待条件恢复"}
+        pname = {"kuaishou": "快手", "douyin": "抖音", "shipinhao": "视频号",
+                 "bilibili": "B站", "tiktok": "TikTok", "xhs": "小红书"}.get(actual_platform, actual_platform)
+        detail = f"任务 {task_id}：{url or ('已发布一条作品' if ok else err)}"
+        if status == "uncertain":
+            detail += "\n已提交不代表失败，请核对平台结果，勿重复投稿。"
+        schedule_event(f"publish:{task_id}:{status}", f"{pname}{labels.get(status, status)}",
+                       detail, category="publish", platform=actual_platform,
+                       account_id=account_id)
         return {"ok": ok, "url": url, "error": err}
 
     # ── 活跃时段(夜间静默)──
@@ -4091,6 +4341,7 @@ class MonitorEngine:
             use_ai = bool(r.use_ai)
             acc = s.get(DouyinAccount, r.account_id) if r.account_id else None
             rf["account_uid"] = acc.uid if acc else ""
+            rf["account_cookie"] = acc.cookie if acc else ""
             rf["has_creator"] = bool(acc and acc.creator_storage_state)
             if acc and acc.status == "invalid":
                 self._mark_rule(rule_id, "账号登录态已失效")
@@ -4313,6 +4564,68 @@ class MonitorEngine:
         candidate: {aweme_id, xsec_token, target_comment_id, target_nick, ctx, source_text}"""
         platform, mode, kind = rf["platform"], rf["mode"], rf["target_kind"]
         cands: list = []
+        # ── B站:Web API(WBI 签名),全程不打开浏览器 ──
+        if platform == "bilibili":
+            from ..platforms.bilibili.api import BiliClient, parse_comment
+            from ..platforms.bilibili.qrlogin import cookies_dict
+
+            cookies = cookies_dict(rf.get("account_cookie") or "")
+            if not cookies.get("SESSDATA"):
+                return [], "B站 账号登录态无效,请重新扫码登录"
+            cfg = self.cfg.engine
+            recent = max(1, min(50, int(cfg.comment_recent_works or 5)))
+            days = int(getattr(cfg, "comment_recent_days", 0) or 0)
+            pages = max(1, min(10, int(cfg.comment_max_scrolls or 3)))
+            my_mid = str(rf.get("account_uid") or acc_sec_uid or "")
+            # auto_reply 只回一级评论:楼中楼要额外的 root 定位,先不做,避免回错楼层
+            client = BiliClient(cookies, proxy=proxy,
+                                timeout=cfg.request_timeout_seconds)
+            async with client:
+                works: list = []
+                if mode == "auto_comment":
+                    if kind == "keyword":
+                        return [], ("B站 暂不支持关键词发现,请改用「指定作品」"
+                                    "或「指定 UP 主」模式")
+                    mid = str(rf.get("sec_uid") or "").strip()
+                    if not mid.isdigit():
+                        return [], "请填写目标 UP 主的 UID(或空间链接 space.bilibili.com/UID)"
+                    works = await client.user_videos(mid, limit=recent, days=days)
+                elif kind == "work" and rf.get("aweme_id"):
+                    works = [{"bvid": rf["aweme_id"], "aid": "", "title": ""}]
+                else:
+                    if not my_mid.isdigit():
+                        return [], "账号缺少 B站 UID,请重新扫码登录后再建规则"
+                    works = await client.user_videos(my_mid, limit=recent, days=days)
+                for work in works:
+                    bvid = str(work.get("bvid") or "")
+                    if not bvid:
+                        continue
+                    if mode == "auto_comment":
+                        cands.append({"aweme_id": bvid, "xsec_token": "",
+                                      "target_comment_id": "", "target_nick": "",
+                                      "ctx": {}, "source_text": work.get("title") or ""})
+                        continue
+                    aid = str(work.get("aid") or "")
+                    if not aid:
+                        aid = str((await client.video_info(bvid)).get("aid") or "")
+                    if not aid:
+                        continue
+                    rows = await client.comments(aid, max_pages=pages)
+                    for row in rows:
+                        c = parse_comment(row, aweme_id=bvid)
+                        if not c.get("comment_id"):
+                            continue
+                        if my_mid and str(c.get("user_sec_uid") or "") == my_mid:
+                            continue                     # 不回复自己
+                        if c.get("reply_to"):
+                            continue                     # 跳过楼中楼,只回一级评论
+                        cands.append({"aweme_id": bvid, "xsec_token": "",
+                                      "target_comment_id": c["comment_id"],
+                                      "target_nick": c.get("user_nickname", ""),
+                                      "ctx": {"nick": c.get("user_nickname", ""),
+                                              "kw": rf.get("keyword", "")},
+                                      "source_text": c.get("text", "")})
+            return cands, ""
         # ── 小红书:签名直连 ──
         if platform == "xhs":
             client = self._xhs_client(identity, state, proxy)
@@ -5098,7 +5411,9 @@ class MonitorEngine:
                 return {"ok": False, "error": "proxy unavailable"}
             dy_write_mode = (self._douyin_write_mode()
                              if platform == "douyin" else "browser")
-            api_only = platform == "douyin" and dy_write_mode == "api"
+            # B站 评论写入走 Web API(csrf + WBI),不需要启动浏览器
+            api_only = ((platform == "douyin" and dy_write_mode == "api")
+                        or platform == "bilibili")
             environment_error = ("" if api_only else
                                  self._native_write_environment_error(
                                      acc, headed=True, browser_mode=True))
@@ -5184,6 +5499,41 @@ class MonitorEngine:
                     require_reply=bool(target_cid),
                     on_submit=lambda: self._mark_write_submit(CommentTask, task_id),
                     headed=True, target_url=target_url)
+            elif platform == "bilibili":
+                # 纯 Web API:一个 POST 带 csrf 就够了,不开浏览器、不占网络槽
+                method = "api"
+                from ..platforms.bilibili.api import BiliApiError, BiliClient
+                from ..platforms.bilibili.qrlogin import cookies_dict
+
+                cookies = cookies_dict(acc.cookie or "")
+                if not cookies.get("SESSDATA"):
+                    ok, err = False, "B站 登录态已失效,请重新扫码登录"
+                elif not cookies.get("bili_jct"):
+                    ok, err = False, "B站 登录态已失效(缺少 csrf),请重新扫码登录"
+                else:
+                    try:
+                        async with BiliClient(
+                                cookies, ua=ua, proxy=proxy,
+                                timeout=self.cfg.engine.request_timeout_seconds) as client:
+                            info = await client.video_info(aweme_id)
+                            aid = str(info.get("aid") or "")
+                            if not aid:
+                                ok, err = False, "无法解析该视频的 aid"
+                            else:
+                                rpid = await client.reply(
+                                    aid, content, root=target_cid, parent=target_cid)
+                                ok, result = True, (rpid or "ok")
+                    except BiliApiError as exc:
+                        # 按错误类别给风控中心可识别的文案:auth -> 置账号失效,risk -> 退避
+                        if exc.category == "auth":
+                            ok, err = False, "B站 登录态已失效,请重新扫码登录"
+                        elif exc.category == "risk":
+                            ok, err = False, f"B站 风控校验失败: {exc}"
+                        elif exc.code is None:
+                            # 网络层失败:POST 是否已落地未知,不能自动重试
+                            ok, err = False, f"write_uncertain:B站 请求结果未确认: {exc}"
+                        else:
+                            ok, err = False, str(exc)
             elif platform == "douyin" and dy_write_mode in {"api", "hybrid"}:
                 method = "api"
                 cookie = dy_cookie_from_state(state)
@@ -5293,31 +5643,26 @@ class MonitorEngine:
             log.info("评论任务 %s 失败: %s", task_id, err)
         return {"ok": ok, "error": err, "method": method}
 
-    async def _notify_comments(self, target_name: str, work_desc: str, comments: list):
-        with get_session() as s:
-            chans = s.exec(select(NotificationChannel)
-                           .where(NotificationChannel.enabled == True)).all()  # noqa: E712
-            channels = [{"type": c.type, "config": _loads(c.config)} for c in chans]
-        if not channels:
-            return
-        title = f"评论监控 · {target_name} 有 {len(comments)} 条新评论"
-        head = (work_desc or "")[:20]
-        lines = [f"作品:{head}"]
-        for c in comments[:6]:
-            lines.append(f"· {c['user_nickname']}: {c['text'][:40]}")
-        if len(comments) > 6:
-            lines.append(f"… 等共 {len(comments)} 条")
-        try:
-            await notify_all(channels, title, "\n".join(lines))
-        except Exception as e:
-            log.warning("评论通知失败: %s", e)
+    async def _notify_comments(self, target_name: str, work_desc: str, comments: list,
+                               *, platform="douyin", watch_id=0, aweme_id=""):
+        for comment in comments:
+            subtype = "replies" if comment.get("reply_to") else "comments"
+            label = "新子回复" if subtype == "replies" else "新评论"
+            item_id = comment.get("aweme_id") or aweme_id
+            key = f"comment:{platform}:{watch_id}:{item_id}:{comment['comment_id']}"
+            text = (f"作品：{(work_desc or '')[:100]}\n"
+                    f"{comment.get('user_nickname') or '用户'}：{comment.get('text') or ''}\n"
+                    "来自定时评论采集，仅涵盖实际读取到的内容。")
+            schedule_event(key, f"评论监控 · {target_name} {label}", text,
+                           category="interactions", subtype=subtype, platform=platform)
 
     async def _notify_danmaku(self, target_name: str, work_desc: str,
                               danmakus: list):
         with get_session() as s:
             chans = s.exec(select(NotificationChannel).where(
                 NotificationChannel.enabled == True)).all()  # noqa: E712
-            channels = [{"type": c.type, "config": _loads(c.config)} for c in chans]
+            channels = [{"type": c.type, "config": _loads(c.config)} for c in chans
+                                if c.type != "smtp"]
         if not channels:
             return
         title = f"弹幕监控 · {target_name} 有 {len(danmakus)} 条新弹幕"
@@ -5339,7 +5684,8 @@ class MonitorEngine:
         with get_session() as s:
             chans = s.exec(select(NotificationChannel)
                            .where(NotificationChannel.enabled == True)).all()  # noqa: E712
-            channels = [{"type": c.type, "config": _loads(c.config)} for c in chans]
+            channels = [{"type": c.type, "config": _loads(c.config)} for c in chans
+                                if c.type != "smtp"]
         if not channels:
             return
         title = f"作品监控 · {target_name} 新增 {len(awemes)} 个作品"

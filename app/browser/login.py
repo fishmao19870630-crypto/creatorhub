@@ -474,6 +474,118 @@ async def interactive_xhs_login(mgr: BrowserManager, identity: Identity,
     return logged, state_json, nickname
 
 
+_XHS_CREATOR_ME_API = "/api/galaxy/user/info"
+_XHS_CREATOR_IDENTITY_JS = """() => {
+  // 只认创作平台本人区域，禁止使用全局 span.name 或推荐内容的作者名。
+  const roots = document.querySelectorAll(
+    '.user-info, .account-info, .creator-info, .personal-info, .header-user');
+  for (const root of roots) {
+    if (root.closest('article, [class*="note-item"], [class*="comment"], [class*="recommend"]')) continue;
+    const name = root.querySelector('.user-name, .userName, .nickname, .name');
+    if (!name || !name.getClientRects().length) continue;
+    const nickname = (name.textContent || '').trim();
+    if (!nickname || nickname.length > 40 || /[\\r\\n]/.test(nickname)) continue;
+    const avatar = root.querySelector('img');
+    if (!avatar || !avatar.getClientRects().length) continue;
+    const link = root.querySelector('a[href*="/user/profile/"]');
+    const match = link && new URL(link.href, location.href).pathname.match(/^\\/user\\/profile\\/([a-zA-Z0-9_-]+)$/);
+    return {nickname, userId: match ? match[1] : '',
+      avatar: avatar ? (avatar.currentSrc || avatar.src || '') : ''};
+  }
+  return null;
+}"""
+
+
+def _on_xhs_creator_identity(profile: dict, api_identity: dict | None = None):
+    async def on_response(response):
+        try:
+            url = urlparse(str(response.url))
+            if (url.scheme != "https" or url.hostname != "creator.xiaohongshu.com"
+                    or url.path != _XHS_CREATOR_ME_API or response.status != 200):
+                return
+            _LOG.info("[xhs_creator_profile] route=%s status=%s",
+                      _XHS_CREATOR_ME_API, response.status)
+            payload = await response.json()
+            if not isinstance(payload, dict) or payload.get("success") is False:
+                return
+            if payload.get("code") not in (None, 0, "0"):
+                return
+            if payload.get("success") is not True and payload.get("code") not in (0, "0"):
+                return
+            from ..platforms.xhs.creator_api import parse_creator_user
+            parsed = parse_creator_user(payload.get("data"))
+            if parsed.get("sec_uid") or parsed.get("nickname"):
+                profile.update({k: v for k, v in parsed.items() if v})
+                if api_identity is not None and parsed.get("sec_uid"):
+                    api_identity["user_id"] = parsed["sec_uid"]
+        except Exception:
+            return
+    return on_response
+
+
+async def _xhs_creator_page_identity(page) -> dict:
+    url = urlparse(str(page.url))
+    if (url.scheme != "https" or url.hostname != "creator.xiaohongshu.com"
+            or url.path.startswith("/login")):
+        return {}
+    try:
+        value = await page.evaluate(_XHS_CREATOR_IDENTITY_JS)
+        from ..platforms.xhs.creator_api import parse_creator_user
+        return parse_creator_user(value)
+    except Exception:
+        return {}
+
+
+async def fetch_xhs_creator_profile(mgr: BrowserManager, identity: Identity):
+    """复用账号创作平台浏览器，仅观察页面自发的本人接口和本人区域。"""
+    profile = {}
+    api_identity = {}
+    async with mgr.visible_page(identity) as page:
+        handler = _on_xhs_creator_identity(profile, api_identity)
+        page.on("response", handler)
+        try:
+            await page.goto("https://creator.xiaohongshu.com/new/home",
+                            wait_until="domcontentloaded", timeout=30000)
+            expected_uid = str(getattr(identity, "session_user_id", "") or "")
+            for _ in range(6):
+                dom = await _xhs_creator_page_identity(page)
+                api_uid = str(api_identity.get("user_id") or "")
+                dom_uid = str(dom.get("sec_uid") or "")
+                observed_ids = {uid for uid in (expected_uid, api_uid, dom_uid) if uid}
+                if len(observed_ids) > 1:
+                    _LOG.warning("[xhs_creator_profile] result=identity_conflict")
+                    return {}, "creator_identity_conflict"
+                if expected_uid and not api_uid:
+                    profile.clear()
+                if not expected_uid or dom_uid == expected_uid:
+                    for key, value in dom.items():
+                        if value and not profile.get(key):
+                            profile[key] = value
+                if profile.get("nickname"):
+                    if api_identity.get("user_id"):
+                        await mgr.save_authenticated_session(
+                            identity, scope="creator",
+                            authenticated_user_id=api_identity["user_id"],
+                            context=page.context)
+                    return profile, ""
+                await mgr.xhs_interaction.pause(0.45, 0.65)
+            route = urlparse(str(page.url)).path
+            login_redirect = route.startswith("/login")
+            _LOG.info("[xhs_creator_profile] result=%s api_identity=%s",
+                      "login_redirect" if login_redirect else "identity_incomplete",
+                      bool(api_identity.get("user_id")))
+            if login_redirect:
+                return {}, "logged_out"
+            if api_identity.get("user_id"):
+                await mgr.save_authenticated_session(
+                    identity, scope="creator",
+                    authenticated_user_id=api_identity["user_id"],
+                    context=page.context)
+            return profile, "" if profile else "creator_identity_unavailable"
+        finally:
+            page.remove_listener("response", handler)
+
+
 async def interactive_xhs_creator_login(mgr: BrowserManager, identity: Identity,
                                         timeout_seconds: int = 180,
                                         force_reauth: bool = False,
@@ -488,7 +600,11 @@ async def interactive_xhs_creator_login(mgr: BrowserManager, identity: Identity,
     logged = False
     nickname = ""
     state_json = ""
+    profile = {}
+    identity.observed_login_profile = {}
     async with mgr.visible_page(identity) as page:
+        handler = _on_xhs_creator_identity(profile)
+        page.on("response", handler)
         await _focus(page)
         await page.goto(
             "https://creator.xiaohongshu.com/login",
@@ -502,21 +618,30 @@ async def interactive_xhs_creator_login(mgr: BrowserManager, identity: Identity,
             names = {c["name"] for c in cookies}
             ws = next((c.get("value", "") for c in cookies if c["name"] == "web_session"), "")
             # 创作平台登录成功:出现创作者专属 Cookie,或离开 /login 且 web_session 变为有效
-            on_creator = "creator.xiaohongshu.com" in page.url and "/login" not in page.url
-            if (names & _XHS_CREATOR_COOKIES) or \
-                    (on_creator and ws and len(ws) >= 20 and ws != init_ws):
+            current_url = urlparse(str(page.url))
+            on_creator = (current_url.hostname == "creator.xiaohongshu.com"
+                          and not current_url.path.startswith("/login"))
+            if on_creator and ((names & _XHS_CREATOR_COOKIES) or
+                               (ws and len(ws) >= 20 and ws != init_ws)):
                 try:
                     state_json = json.dumps(await ctx.storage_state())
                     logged = True
                 except Exception:
                     pass
                 if logged:
-                    try:
-                        nickname = await _read_xhs_nickname(page)
-                    except Exception:
-                        pass
+                    for _ in range(6):
+                        dom = await _xhs_creator_page_identity(page)
+                        for key, value in dom.items():
+                            if value and not profile.get(key):
+                                profile[key] = value
+                        if profile.get("nickname"):
+                            break
+                        await mgr.xhs_interaction.pause(0.45, 0.65)
+                    nickname = profile.get("nickname", "")
+                    identity.observed_login_profile = dict(profile)
                     break
             await mgr.xhs_interaction.pause(0.70, 1.15)
+        page.remove_listener("response", handler)
     return logged, state_json, nickname
 
 

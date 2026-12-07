@@ -1840,6 +1840,7 @@
     <button role="tab" data-pf="xhs" onclick="switchPlatform('xhs')">小红书</button>
     <button role="tab" data-pf="kuaishou" onclick="switchPlatform('kuaishou')">快手</button>
     <button role="tab" data-pf="shipinhao" onclick="switchPlatform('shipinhao')">视频号</button>
+    <button role="tab" data-pf="bilibili" onclick="switchPlatform('bilibili')">B站</button>
     <button role="tab" data-pf="tiktok" onclick="switchPlatform('tiktok')">TikTok</button>
   </div>
   <div class="header-actions">
@@ -1861,7 +1862,7 @@
   <nav class="nav" aria-label="主导航">
     <button class="navitem" data-tab="overview" onclick="switchTab('overview', true)"><svg><use href="#i-overview"/></svg><span class="nav-label">工作概览</span></button>
     <button class="navitem" data-tab="accounts" onclick="switchTab('accounts', true)"><svg><use href="#i-card"/></svg><span class="nav-label">平台账号</span><span class="nav-badge" id="tb-acc">0</span></button>
-    <button class="navitem notsh-only" data-tab="monitors" onclick="switchTab('monitors', true)"><svg><use href="#i-target"/></svg><span class="nav-label">作品监控</span><span class="nav-badge" id="tb-mon">0</span></button>
+    <button class="navitem notsh-only bili-hide" data-tab="monitors" onclick="switchTab('monitors', true)"><svg><use href="#i-target"/></svg><span class="nav-label">作品监控</span><span class="nav-badge" id="tb-mon">0</span></button>
     <button class="navitem collect-only" data-tab="collections" onclick="switchTab('collections', true)"><svg><use href="#i-hash"/></svg><span class="nav-label" id="nav-collections-label">关键词采集</span><span class="nav-badge" id="tb-col">0</span></button>
     <button class="navitem notsh-only" data-tab="comments" onclick="switchTab('comments', true)"><svg><use href="#i-msg"/></svg><span class="nav-label">评论监控</span><span class="nav-badge" id="tb-watch">0</span></button>
     <button class="navitem dy-only" data-tab="danmaku" onclick="switchTab('danmaku', true)"><svg><use href="#i-captions"/></svg><span class="nav-label">弹幕监控</span><span class="nav-badge" id="tb-danmaku">0</span></button>
@@ -1959,9 +1960,15 @@
         <button class="ghost ks-only" onclick="startKsCreatorLogin()" title="普通快手扫码登录已可用于发布；仅在创作平台仍提示登录时使用"><svg><use href="#i-send"/></svg>创作平台登录（备用）</button>
         <button class="ghost ks-only" onclick="toggleCookie()">Cookie 粘贴</button>
         <button class="sh-only" onclick="startChannelsLogin()"><svg><use href="#i-login"/></svg>视频号登录</button>
+        <button class="bili-only" onclick="startBiliLogin()"><svg><use href="#i-qr"/></svg>B站扫码登录</button>
+        <button class="ghost bili-only" onclick="toggleCookie()">Cookie 粘贴</button>
         <button class="tk-only" onclick="startTikTokLogin()"><svg><use href="#i-login"/></svg>TikTok 登录</button>
       </div>
       <div id="qrbox" style="display:none;margin-bottom:14px">
+        <div id="biliqr" style="display:none;text-align:center;margin-bottom:10px">
+          <img id="biliqr-img" alt="B站登录二维码" style="width:220px;height:220px;border-radius:12px;background:#fff;padding:8px;box-shadow:0 2px 12px rgba(0,0,0,.12)">
+          <div class="mut" style="margin-top:8px">打开 B站 App → 我的 → 扫一扫</div>
+        </div>
         <div class="mut" id="qrstatus">准备中…</div>
       </div>
       <div id="cookiebox" style="display:none" class="stack">
@@ -2933,7 +2940,7 @@
           </div>
         </div>
         <div>
-          <label class="field" for="pub-title">标题(≤20 字)</label>
+          <label class="field" for="pub-title" id="pub-title-label">标题(≤20 字)</label>
           <input id="pub-title" maxlength="20" placeholder="给作品起个标题">
         </div>
         <div>
@@ -2943,6 +2950,14 @@
         <div class="form-grid">
           <div class="form-field"><label for="pub-topics">话题</label><input id="pub-topics" placeholder="逗号分隔，不用带 #；例如：露营,户外"></div>
           <div class="form-field"><label for="pub-when">发布时间</label><input type="datetime-local" id="pub-when" aria-label="定时发布（留空则尽快发布）"><div class="field-help">留空表示尽快发布</div></div>
+        </div>
+        <div class="form-field">
+          <label for="pub-ai-decl">内容声明</label>
+          <select id="pub-ai-decl" aria-label="内容声明">
+            <option value="none">无需声明</option>
+            <option value="ai_generated">内容由 AI 生成（加平台标识）</option>
+          </select>
+          <div class="field-help">画面、配音或文案由 AI 生成/合成时请选此项；平台只认发布页的原生声明开关，正文里写一句不算</div>
         </div>
         <div class="form-field sh-only">
           <label for="pub-location">位置（可选）</label><input id="pub-location" placeholder="城市或地点名，例如：东莞市 / 杭州西湖">
@@ -3113,7 +3128,7 @@
   <div class="card">
     <div class="card-head">
       <span class="card-ic"><svg><use href="#i-bell"/></svg></span>
-      <h2>通知推送 <span class="sub">新作品 / 新评论时提醒</span></h2>
+      <h2>通知推送 <span class="sub">人工介入 / 发布结果 / 可选互动提醒</span></h2>
     </div>
     <div class="form-grid download-grid">
       <div class="form-field">
@@ -3126,13 +3141,14 @@
           <option value="bark">Bark</option>
           <option value="dingtalk">钉钉</option>
           <option value="telegram">Telegram</option>
+          <option value="smtp">邮件 SMTP</option>
         </select>
       </div>
     </div>
     <div class="form-field notification-config">
       <label for="n-config">渠道配置 JSON</label>
       <textarea id="n-config" class="code-input" rows="4" spellcheck="false" aria-describedby="n-config-help" onblur="validateNotificationConfig()" oninput="if(this.getAttribute('aria-invalid')==='true') validateNotificationConfig()"></textarea>
-      <div class="field-help" id="n-config-help">切换渠道类型时会自动填入所需字段模板</div>
+      <div class="field-help" id="n-config-help">切换类型自动填入模板。邮件支持 SSL / STARTTLS；可用 source_env_file 引用服务端已有 SMTP 配置，to 填 self 发给发件邮箱自身。互动提醒依赖已启用的采集任务，不是平台即时推送；关闭互动不影响人工介入和发布结果提醒。</div>
     </div>
     <div class="form-actions">
       <span class="status-text" id="n-msg" role="status" aria-live="polite"></span>
@@ -3620,17 +3636,19 @@
       </div>
       <div class="tabbar" style="position:static;margin-bottom:14px">
         <button class="tab active" data-hubtab="myworks" onclick="switchHubTab('myworks')"><svg><use href="#i-film"/></svg>我的作品 <span class="tab-badge" id="hb-myworks">0</span></button>
-        <button class="tab notsh-only tk-hide" data-hubtab="following" onclick="switchHubTab('following')"><svg><use href="#i-user"/></svg>关注 <span class="tab-badge" id="hb-following">0</span></button>
-        <button class="tab notsh-only tk-hide" data-hubtab="fans" onclick="switchHubTab('fans')"><svg><use href="#i-heart"/></svg>粉丝 <span class="tab-badge" id="hb-fans">0</span></button>
-        <button class="tab notsh-only tk-hide" data-hubtab="dm" onclick="switchHubTab('dm')"><svg><use href="#i-send"/></svg>私信 <span class="tab-badge" id="hb-dm">0</span></button>
+        <button class="tab notsh-only tk-hide bili-hide" data-hubtab="following" onclick="switchHubTab('following')"><svg><use href="#i-user"/></svg>关注 <span class="tab-badge" id="hb-following">0</span></button>
+        <button class="tab notsh-only tk-hide bili-hide" data-hubtab="fans" onclick="switchHubTab('fans')"><svg><use href="#i-heart"/></svg>粉丝 <span class="tab-badge" id="hb-fans">0</span></button>
+        <button class="tab notsh-only tk-hide bili-hide" data-hubtab="dm" onclick="switchHubTab('dm')"><svg><use href="#i-send"/></svg>私信 <span class="tab-badge" id="hb-dm">0</span></button>
         <button class="tab" data-hubtab="stats" onclick="switchHubTab('stats')"><svg><use href="#i-eye"/></svg>数据 <span class="tab-badge" id="hb-stats">0</span></button>
       </div>
 
       <div data-hubpanel="myworks">
         <div style="display:flex;gap:12px;align-items:flex-start;margin-bottom:12px">
-          <div class="hint" style="margin:0;flex:1">点「同步作品」用当前账号登录态读取自己的已发布作品。TikTok 会打开本账号公开主页，并同时读取作品接口、页面内嵌数据和可见作品卡。计数只统计当前所选账号。</div>
+          <div class="hint" style="margin:0;flex:1">「同步作品」只读取当前账号；「同步本平台全部账号作品」按当前平台账号逐个读取，失败或风控暂缓不重试。沿用各平台现有分页、滚动和数量限制，不保证抓全历史，不发布作品、不删除已有作品。B站读取空间公开视频，最多5页（150条）。作品列表与计数仍只展示所选账号。</div>
           <button class="ghost sm" style="flex:0 0 auto" onclick="syncMyWorks()"><svg><use href="#i-download"/></svg>同步作品</button>
+          <button id="platform-work-sync-btn" class="ghost sm" style="flex:0 0 auto" onclick="syncPlatformWorks(this)">同步本平台全部账号作品</button>
         </div>
+        <div id="platform-work-sync-status" class="hint" role="status" aria-live="polite" hidden></div>
         <div id="mw-grid" class="xhs-grid"></div>
       </div>
 
@@ -3873,6 +3891,28 @@
   <p class="command-hint" id="command-hint">↑ ↓ 选择 · Enter 打开 · Esc 关闭 · 仅显示当前平台可用功能</p>
 </dialog>
 <div id="toasts" aria-live="polite" aria-atomic="false"></div>
+
+<!-- 人工介入提示:AI / MCP 或引擎遇到平台验证时弹出,由人过验证后关闭 -->
+<div id="human-action-modal" class="human-modal" hidden role="dialog" aria-modal="true"
+     aria-labelledby="human-action-title">
+  <div class="human-card">
+    <div class="human-head">
+      <span class="human-dot" aria-hidden="true"></span>
+      <h2 id="human-action-title">需要你完成平台验证</h2>
+      <button class="ghost sm" onclick="humanActionLater()" aria-label="稍后处理"><svg><use href="#i-x"/></svg></button>
+    </div>
+    <div class="human-body">
+      <p id="human-action-reason">平台要求人工验证</p>
+      <p class="mut" id="human-action-meta"></p>
+      <p class="human-tip">这是 AI / 自动发布流程卡住的地方。点「打开浏览器处理」在有头窗口里完成滑块 / 短信 / 扫码，回来后点「我已处理完」。</p>
+    </div>
+    <div class="human-actions">
+      <button class="ghost sm" onclick="humanActionLater()">稍后再说</button>
+      <button class="sm" id="human-action-open" onclick="humanActionOpen()">打开浏览器处理</button>
+      <button class="sm primary" onclick="humanActionResolve()">我已处理完</button>
+    </div>
+  </div>
+</div>
 <button id="backtop" class="ghost" type="button" tabindex="-1" aria-hidden="true" onclick="window.scrollTo({top:0,behavior:'smooth'})" aria-label="返回顶部" title="返回顶部"><svg><use href="#i-next"/></svg></button>
 
 <script src="/static/submissions.js"></script>

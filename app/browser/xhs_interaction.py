@@ -9,6 +9,35 @@ from contextlib import asynccontextmanager
 from typing import Any, Awaitable, Callable
 
 
+_READ_EDITOR_TEXT = r"""el => {
+    if (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') return el.value;
+    const blocks = new Set(['P', 'DIV', 'LI', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'BLOCKQUOTE', 'PRE']);
+    const read = node => {
+        if (node.nodeType === 3) return node.nodeValue || '';
+        if (node.nodeType !== 1) return '';
+        if (node.tagName === 'BR') return '\n';
+        const children = Array.from(node.childNodes);
+        const paragraph = blocks.has(node.tagName) || node === el;
+        let text = '';
+        let previousBlock = false;
+        children.forEach((child, index) => {
+            // 段落末尾 BR 为光标占位；连续 BR 的前几个仍是真实空行。
+            if (paragraph && index === children.length - 1 && child.nodeName === 'BR') return;
+            const block = blocks.has(child.nodeName);
+            if (index > 0 && (block || previousBlock)) text += '\n';
+            text += read(child);
+            previousBlock = block;
+        });
+        return text;
+    };
+    return read(el);
+}"""
+
+
+class XhsTextVerificationError(RuntimeError):
+    """仅携带字段和差异位置，不携带用户输入或页面内容。"""
+
+
 class XhsVisibleActionGate:
     """Permit one active, user-visible Xiaohongshu action on the machine."""
 
@@ -114,7 +143,8 @@ class XhsInteractionPolicy:
         await locator.press(f"{modifier}+A")
         await locator.press("Backspace")
 
-    async def type_short(self, locator: Any, text: str) -> None:
+    async def type_short(
+            self, locator: Any, text: str, *, field: str = "text") -> None:
         await self._prepare_input(locator)
         # Keep the requested text exact; vary pauses, not content or targets.
         burst_left = int(self.rng.randint(3, 7))
@@ -127,28 +157,58 @@ class XhsInteractionPolicy:
             elif character.isspace() or burst_left <= 0:
                 await self._pause(0.1, 0.3)
                 burst_left = int(self.rng.randint(3, 7))
-        await self._verify_text(locator, str(text))
+        await self._verify_text(locator, str(text), field=field)
         await self.reading_pause(content_length=len(str(text)))
 
     async def insert_long(
-            self, locator: Any, text: str, *, page: Any | None = None) -> None:
+            self, locator: Any, text: str, *, page: Any | None = None,
+            field: str = "text") -> None:
         await self._prepare_input(locator)
         target_page = page or getattr(locator, "page", None)
         if target_page is None or not hasattr(target_page, "keyboard"):
             raise RuntimeError("长文本输入缺少活动页面")
         await target_page.keyboard.insert_text(str(text))
         await self._pause(0.08, 0.18)
-        await self._verify_text(locator, str(text))
+        await self._verify_text(locator, str(text), field=field)
         await self.reading_pause(content_length=len(str(text)))
 
-    async def _verify_text(self, locator: Any, expected: str) -> None:
-        try:
-            actual = await locator.input_value()
-        except Exception:
-            actual = await locator.evaluate(
-                "el => el.value ?? el.innerText ?? el.textContent ?? ''")
-        if str(actual) != expected:
-            raise RuntimeError("小红书文本输入结果与预期不一致")
+    async def _verify_text(
+            self, locator: Any, expected: str, *, field: str = "text") -> None:
+        field_name = {
+            "title": "标题", "body": "正文", "comment": "评论",
+            "text": "文本",
+        }.get(field, "文本")
+        # 只统一换行编码；空格、空段落、话题字符均参与精确比较。
+        expected = expected.replace("\r\n", "\n").replace("\r", "\n")
+        actual = ""
+        consecutive_matches = 0
+        read_failed = False
+        for attempt in range(6):
+            try:
+                try:
+                    value = await locator.input_value(timeout=1000)
+                except Exception:
+                    value = await locator.evaluate(_READ_EDITOR_TEXT)
+                if not isinstance(value, str):
+                    raise ValueError("文本读回类型无效")
+                actual = value.replace("\r\n", "\n").replace("\r", "\n")
+                read_failed = False
+                consecutive_matches = consecutive_matches + 1 if actual == expected else 0
+                if consecutive_matches >= 2:
+                    return
+            except Exception:
+                read_failed = True
+                consecutive_matches = 0
+            if attempt < 5:
+                await self._pause(0.08, 0.18)
+        first_difference = next(
+            (index for index, (wanted, got) in enumerate(zip(expected, actual))
+             if wanted != got), min(len(expected), len(actual)))
+        state = "读取失败" if read_failed else "未取得连续两次精确匹配"
+        raise XhsTextVerificationError(
+            f"小红书文本输入结果与预期不一致；字段={field_name}；"
+            f"预期长度={len(expected)}；实际长度={len(actual)}；"
+            f"首差异位置={first_difference}；读取次数=6；状态={state}") from None
 
     async def scroll_step(self, page: Any, *, direction: int = 1) -> int:
         # Triangular sampling avoids a flat machine-like distribution while

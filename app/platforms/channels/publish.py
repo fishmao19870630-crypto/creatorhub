@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from pathlib import Path
 from typing import List, Tuple
 
@@ -62,9 +63,10 @@ _CREATE_IMAGE_BTN = ['text=发表图文', 'button:has-text("发表图文")',
 # 发布按钮
 _PUBLISH_BTN = [
     '.post-view .form-btns button.weui-desktop-btn_primary',
-    '.post-view .form-btns button',
     'button:has-text("发表")',
     'button:has-text("发布")',
+    '[role="button"]:has-text("发表")',
+    '[role="button"]:has-text("发布")',
 ]
 # 发布成功判据(页面跳转/出现提示)
 _OK_TEXTS = ["发表成功", "发布成功", "提交成功"]
@@ -168,27 +170,89 @@ async def _find_in_frames(page, selectors):
     return None, None
 
 
+async def _fill_visible_verified(page, selectors, value: str) -> bool:
+    """只填可见编辑器，并读回完整文本；不追加、不静默截断。"""
+    for frame in page.frames:
+        for selector in selectors:
+            try:
+                inputs = frame.locator(selector)
+                for index in range(await inputs.count()):
+                    editor = inputs.nth(index)
+                    if not await editor.is_visible():
+                        continue
+                    await editor.fill(value, timeout=5000)
+                    actual = await editor.evaluate(
+                        "el => 'value' in el ? el.value : el.innerText")
+                    if (actual or "").replace("\r\n", "\n").strip() == value.replace("\r\n", "\n").strip():
+                        return True
+                    return False
+            except Exception:
+                continue
+    return False
+
+
+async def _publish_button(page):
+    """仅选择可见、精确命名的发表按钮，不能误点取消或其他表单按钮。"""
+    for frame in page.frames:
+        for selector in _PUBLISH_BTN:
+            try:
+                buttons = frame.locator(selector)
+                for index in range(await buttons.count()):
+                    button = buttons.nth(index)
+                    if (await button.is_visible()
+                            and (await button.inner_text()).strip() in {"发表", "发布"}):
+                        return button
+            except Exception:
+                continue
+    return None
+
+
+def _redact_diag(text: str) -> str:
+    text = re.sub(r"(?<!\d)1[3-9]\d{9}(?!\d)", "[手机号已脱敏]", text)
+    text = re.sub(r"[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}", "[邮箱已脱敏]", text)
+    return re.sub(r"(?i)(token|cookie|session|openid|unionid)([=:：\s]+)[^\s,;，；]+",
+                  r"\1\2[已脱敏]", text)
+
+
 async def _collect_diag(page, tag: str) -> str:
     """采集发布页真实 DOM 诊断,返回**紧凑单行摘要**(会拼进 UI 错误文案,你不用翻控制台),
-    同时打到服务端日志。每个 frame 报:普通/shadow 里的 file input 数、upload 元素数、
-    .post-view 数、按钮文案。"""
+    同时打到服务端日志。递归开放 shadowRoot，记录上传入口、可见按钮、弹层正文和页面文本，
+    不根据「我知道了」等通用按钮文案猜测拦截原因。"""
     parts = []
     try:
         for i, fr in enumerate(page.frames):
             try:
-                info = await fr.evaluate("""() => {
-                    const q = (s) => document.querySelectorAll(s).length;
-                    let sf = 0;
+                info = await fr.evaluate(r"""() => {
+                    const roots = [document];
                     const walk = (root) => root.querySelectorAll('*').forEach(el => {
-                        if (el.shadowRoot) { sf += el.shadowRoot.querySelectorAll('input[type=file]').length; walk(el.shadowRoot); }
+                        if (el.shadowRoot) { roots.push(el.shadowRoot); walk(el.shadowRoot); }
                     });
                     try { walk(document); } catch(e){}
-                    const btns = [...document.querySelectorAll('button,[role=button],.weui-desktop-btn')]
-                        .map(b => (b.innerText||'').trim()).filter(Boolean).slice(0, 8);
+                    const all = (s) => roots.flatMap(root => [...root.querySelectorAll(s)]);
+                    const visible = (el) => el.getClientRects().length > 0 &&
+                        getComputedStyle(el).visibility !== 'hidden' &&
+                        getComputedStyle(el).display !== 'none';
+                    const text = (el) => (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim();
+                    const btns = all('button,[role=button],.weui-desktop-btn').filter(visible)
+                        .map(b => `${text(b)}${b.disabled ? '(disabled)' : ''}`).filter(Boolean).slice(0, 16);
+                    const dialogs = all('[role=dialog],[aria-modal=true],.weui-desktop-dialog,[class*=modal]')
+                        .filter(visible).map(text).filter(Boolean).slice(0, 4);
+                    const errors = [...new Set(all('[role=alert],[aria-invalid=true],[class*=error],[class*=invalid]')
+                        .filter(visible).map(text).filter(Boolean))].slice(0, 20);
+                    const fields = all('input,textarea,select,[aria-required=true]').filter(visible)
+                        .filter(el => el.required || el.getAttribute('aria-required') === 'true' ||
+                            el.getAttribute('aria-invalid') === 'true' || (el.validity && !el.validity.valid))
+                        .map(el => ({name: el.getAttribute('aria-label') || el.getAttribute('placeholder') ||
+                            el.getAttribute('name') || el.getAttribute('id') || el.tagName,
+                            required: !!el.required || el.getAttribute('aria-required') === 'true',
+                            invalid: el.getAttribute('aria-invalid') === 'true' || !!(el.validity && !el.validity.valid),
+                            message: el.validationMessage || ''})).slice(0, 20);
+                    const body = roots.flatMap(root => [...(root.body ? [root.body] : root.children)])
+                        .filter(visible).map(text).filter(Boolean).join(' ').slice(0, 2000);
                     const host = (location.host||'') + (location.pathname||'');
-                    return `${host} fi=${q('input[type=file]')} sf=${sf} up=${q('[class*=upload]')} pv=${q('.post-view')} btn=[${btns.join('/')}]`;
+                    return `${host} fi=${document.querySelectorAll('input[type=file]').length} sf=${all('input[type=file]').length - document.querySelectorAll('input[type=file]').length} up=${all('[class*=upload]').length} pv=${all('.post-view').length} btn=[${btns.join('/')}] dialogs=${JSON.stringify(dialogs)} errors=${JSON.stringify(errors)} fields=${JSON.stringify(fields)} text=${body}`;
                 }""")
-                parts.append(f"f{i}:{info}")
+                parts.append(f"f{i}:{_redact_diag(str(info))}")
             except Exception:
                 parts.append(f"f{i}:eval_err")
     except Exception:
@@ -202,22 +266,38 @@ async def publish_channels(mgr: BrowserManager, identity: Identity,
                            storage_state_json: str, media_type: str, title: str,
                            desc: str, media_paths: List[str], topics: str = "",
                            headed: bool = True, timeout_seconds: int = 180,
-                           location: str = ""
+                           location: str = "", ai_declaration: str = "none"
                            ) -> Tuple[bool, str, str]:
     """发布一条视频号作品。返回 (ok, result_url, error)。
     location:可选,视频号位置 POI(best-effort,设不上不影响发布)。
+    ai_declaration:ai_generated=必须确认原生声明；ai_best_effort=尽力设置，未确认警告后继续。
     storage_state_json 仅校验用,实际登录态在该账号持久 profile 里。"""
+    from ..declaration import apply_ai_declaration
+
+    declaration_policy = (ai_declaration or "none").strip().lower()
+    want_decl = declaration_policy in {"ai_generated", "ai_best_effort"}
+    required = declaration_policy == "ai_generated"
     files = [str(Path(p)) for p in media_paths if p and Path(p).exists()]
     if not files:
         return False, "", "没有可用的本地媒体文件(路径不存在)"
+    # 用户实际页面已证实间隔点不在短标题允许的符号中；不扩展为全平台规则。
+    if "·" in (title or ""):
+        return False, "", "视频号短标题包含不支持的间隔点「·」，未提交；请将其替换为普通空格，其他文字保持不变。"
+    if len(title or "") > 16:
+        return False, "", "视频号短标题超过16个字符，未提交；请明确修改标题，不会自动截断。"
     tags = [t.strip().lstrip("#") for t in (topics or "").split(",") if t.strip()]
     # 视频号正文:描述 + 话题(标题另填短标题框)
     body = ((desc or "")
-            + ("\n" + " ".join(f"#{t}" for t in tags) if tags else "")).strip()[:1000]
+            + ("\n" + " ".join(f"#{t}" for t in tags) if tags else "")).strip()
+    if len(body) > 1000:
+        return False, "", "视频号正文超过1000个字符，未提交；请明确修改正文，不会自动截断。"
 
     ctx = await mgr.open_headed(identity)
     page = await ctx.new_page()
     ok, result_url, error = False, "", ""
+    declaration_warning = ""
+    submit_attempted = False
+    decl_ok = True          # 未要求声明时视为满足
     try:
         # 视频号发布入口就是 create 页;图文/视频靠点左侧导航切换(finderNewLifeCreateg 会 302 回 create)
         await page.goto(CREATE_URL_VIDEO, wait_until="domcontentloaded", timeout=40000)
@@ -265,63 +345,96 @@ async def publish_channels(mgr: BrowserManager, identity: Identity,
         # 等待转码/上传(视频较久)
         await page.wait_for_timeout(8000 if media_type == "video" else 4000)
 
-        if title:
-            el, _tf = await _find_in_frames(page, _SHORT_TITLE_SEL)
-            if el is not None:
-                try:
-                    await el.fill(title[:16])
-                except Exception:
-                    pass
-        if body:
-            el, _df = await _find_in_frames(page, _DESC_SEL)
-            if el is not None:
-                try:
-                    await el.click()
-                    await page.keyboard.type(body, delay=20)
-                except Exception:
-                    pass
+        if title and not await _fill_visible_verified(page, _SHORT_TITLE_SEL, title):
+            diag = await _collect_diag(page, "title-unconfirmed")
+            return False, "", f"未找到可见短标题输入框或完整标题读回不一致，未提交。DOM诊断: {diag}"
+        if body and not await _fill_visible_verified(page, _DESC_SEL, body):
+            diag = await _collect_diag(page, "body-unconfirmed")
+            return False, "", f"未找到可见描述编辑器或完整正文读回不一致，未提交。DOM诊断: {diag}"
         # 位置 POI(可选,best-effort)
         await _set_location(page, location)
+        # AI 内容声明:视频号「内容声明」里选「内容由 AI 生成」
+        if want_decl:
+            declaration_diagnostics = []
+
+            def declaration_log(message):
+                declaration_diagnostics.append(message)
+                log.info("[channels_publish/ai-declaration] %s", message)
+
+            try:
+                decl_ok = await apply_ai_declaration(page, "shipinhao", logger=declaration_log)
+            except Exception as exc:
+                decl_ok = False
+                declaration_diagnostics.append(f"声明操作异常: {exc!r}")
+            if not decl_ok:
+                stage = declaration_diagnostics[-1] if declaration_diagnostics else "阶段=unknown"
+                if required:
+                    return False, "", ("未能确认「内容由 AI 生成」声明，已停止发表，未点击发表按钮。"
+                                       f"声明诊断: {stage}")
+                error = f"warn:未能确认视频号原生 AI 声明，已按尽力策略继续发表；请到平台核对并补标。声明诊断: {stage}"
+                declaration_warning = error
+                log.warning(error)
         await page.wait_for_timeout(1000)
 
-        pub, _pf = await _find_in_frames(page, _PUBLISH_BTN)
+        pub = await _publish_button(page)
         if pub is None:
             diag = await _collect_diag(page, "no-publish-btn")
-            return False, "", (f"上传/填写已完成但未找到发表按钮。DOM诊断: {diag}")
+            return False, "", (f"上传/填写已完成但未找到可见的精确发表按钮，未提交。DOM诊断: {diag}")
+        try:
+            # trial 只检查可操作性，不产生点击；遮挡/校验提示不能用 force 绕过。
+            await pub.click(timeout=5000, trial=True)
+        except Exception as exc:
+            diag = await _collect_diag(page, "publish-blocked")
+            return False, "", (f"发表按钮尚不可操作，未提交；请核对上传进度/校验提示/弹层: {exc!r}。DOM诊断: {diag}"
+                               + (f"；{declaration_warning}" if declaration_warning else ""))
+        # 点击抛错也可能已提交请求；进入此边界后未知结果必须禁止自动重试。
+        submit_attempted = True
         try:
             await pub.click(timeout=5000)
         except Exception as e:
-            return False, "", f"点发表失败: {e!r}"
+            diag = await _collect_diag(page, "publish-click-error")
+            return False, "", (f"write_uncertain:已尝试点击发表但结果未知，请人工核对，禁止自动重试: {e!r}；DOM诊断: {diag}"
+                               + (f"；{declaration_warning}" if declaration_warning else ""))
 
-        # 等成功:视频号发表后会**跳到「图文/视频管理」列表页**(URL 含 PostList),
-        # 或短暂弹「发表成功」toast。以跳列表页为主判据(实测 finderNewLifePostList)。
+        # 管理页跳转不是本次作品证据；仅等待明确可见的发表成功提示。
         for _ in range(int(timeout_seconds / 2)):
             url_l = page.url.lower()
-            # finderNewLifePostList / post/list 等管理列表页 -> 发表成功后的落点
             if "postlist" in url_l or "/post/list" in url_l:
+                # 发表后跳转到作品列表=正常成功信号（原代码此处误判为未确认）
                 ok = True
                 break
             # toast 可能在主页面或 micro/content iframe 里
             for fr in page.frames:
                 try:
-                    if any([await fr.get_by_text(t, exact=False).count() for t in _OK_TEXTS]):
-                        ok = True
+                    for text in _OK_TEXTS:
+                        notices = fr.get_by_text(text, exact=True)
+                        for i in range(await notices.count()):
+                            if await notices.nth(i).is_visible():
+                                ok = True
+                                break
+                        if ok:
+                            break
+                    if ok:
                         break
                 except Exception:
                     pass
             if ok:
                 break
             await page.wait_for_timeout(2000)
-        result_url = page.url if ok else ""
+        # 管理列表页/发布表单不是作品链接；没有作品专属证据时保留空链接。
+        result_url = ""
         if not ok:
             diag = await _collect_diag(page, "no-success")
-            error = ("已点发表但未确认成功(视频号可能要求封面/实名/过脸验证,请到助手确认)。"
+            error = ("write_uncertain:已尝试发表但未确认成功，请到助手人工核对，禁止自动重试。"
                      f"当前页: {page.url}; DOM诊断: {diag}")
     except Exception as e:
-        error = f"发布异常: {e!r}"
+        error = (f"write_uncertain:发表尝试后发生异常，请人工核对，禁止自动重试: {e!r}"
+                 if submit_attempted else f"发布异常: {e!r}")
     finally:
         try:
             await ctx.close()
         except Exception:
             pass
+    if not ok and declaration_warning and declaration_warning not in error:
+        error += f"；{declaration_warning}"
     return ok, result_url, error

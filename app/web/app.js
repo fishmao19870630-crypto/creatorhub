@@ -1041,7 +1041,7 @@ async function exportModuleReport(module, full = false, explicitBtn = null) {
 }
 
 let PLATFORM = "douyin";
-const PF_NAME = { douyin: "抖音", xhs: "小红书", kuaishou: "快手", shipinhao: "视频号", tiktok: "TikTok" };
+const PF_NAME = { douyin: "抖音", xhs: "小红书", kuaishou: "快手", shipinhao: "视频号", tiktok: "TikTok", bilibili: "B站" };
 let CURRENT_TAB = "overview";
 const PAGE_META = {
   overview: {
@@ -1084,7 +1084,7 @@ const PAGE_META = {
     title: "链接下载", desc: "从分享文案识别链接，检查媒体信息并下载到本地。"
   },
   notifications: {
-    title: "通知渠道", desc: "配置 Bark、钉钉或 Telegram，及时接收任务提醒。"
+    title: "通知渠道", desc: "配置邮件 SMTP、Bark、钉钉或 Telegram，接收人工介入与发布结果提醒。"
   },
   settings: {
     title: "设置", desc: "管理外观、下载、AI 文案与采集运行配置。"
@@ -1099,14 +1099,17 @@ function updatePageContext(name = CURRENT_TAB) {
   document.title = `${meta.title} · ${PF_NAME[PLATFORM] || ""} | CreatorHub`;
   globalThis.CreatorHubWorkbench?.navigate?.();
 }
-// 是否支持「发布」面板
-function pfHasPublish(pf) { return ["xhs", "kuaishou", "douyin", "shipinhao", "tiktok"].includes(pf); }
+// 是否支持「发布」面板；B站与 TikTok 只接受单个视频
+function pfHasPublish(pf) { return ["xhs", "kuaishou", "douyin", "shipinhao", "tiktok", "bilibili"].includes(pf); }
+function pfVideoOnly(pf) { return pf === "bilibili" || pf === "tiktok"; }
 // 视频号只有「本账号」数据(助手接口本账号),不支持监控他人作品/评论
 function pfIsChannels(pf) { return pf === "shipinhao"; }
 function switchPlatform(pf) {
-  if (!["douyin", "xhs", "kuaishou", "shipinhao", "tiktok"].includes(pf)) pf = "douyin";
+  if (!["douyin", "xhs", "kuaishou", "shipinhao", "tiktok", "bilibili"].includes(pf)) pf = "douyin";
   globalThis.CreatorHubWorkbench?.platformChanging?.(pf);
   PLATFORM = pf;
+  renderPlatformWorkSync({ status: "idle" });
+  refreshPlatformWorkSync();
   VIEW_REQUESTS.clear();
   CONTENT_PAGE = COMMENT_PAGE = 1;
   selContent.clear(); selComment.clear();
@@ -1160,36 +1163,52 @@ function applyPlatformUI() {
   document.querySelectorAll(".xhs-only").forEach(e => e.classList.toggle("hidden", PLATFORM !== "xhs"));
   document.querySelectorAll(".ks-only").forEach(e => e.classList.toggle("hidden", PLATFORM !== "kuaishou"));
   document.querySelectorAll(".sh-only").forEach(e => e.classList.toggle("hidden", PLATFORM !== "shipinhao"));
+  document.querySelectorAll(".bili-only").forEach(e => e.classList.toggle("hidden", PLATFORM !== "bilibili"));
+  // B站 二维码只在 B站 面板显示,切到其他平台时收起,避免和浏览器登录提示混在一起
+  if ($("biliqr") && PLATFORM !== "bilibili") $("biliqr").style.display = "none";
   document.querySelectorAll(".tk-only").forEach(e => e.classList.toggle("hidden", PLATFORM !== "tiktok"));
   document.querySelectorAll(".tk-hide").forEach(e => e.classList.toggle("hidden", PLATFORM === "tiktok"));
   document.querySelectorAll(".notsh-only").forEach(e => e.classList.toggle("hidden", pfIsChannels(PLATFORM)));
   document.querySelectorAll(".collect-only").forEach(e => e.classList.toggle(
-    "hidden", !["douyin", "xhs", "kuaishou", "shipinhao", "tiktok"].includes(PLATFORM)));
+    "hidden", !["douyin", "xhs", "kuaishou", "shipinhao", "tiktok", "bilibili"].includes(PLATFORM)));
   document.querySelectorAll(".meta-scope").forEach(e => {
     e.textContent = (PF_NAME[PLATFORM] || "当前平台") + "内独立";
   });
   // 发布面板入口
   document.querySelectorAll(".pub-only").forEach(e => e.classList.toggle("hidden", !pfHasPublish(PLATFORM)));
   // 发布面板文案随平台切换
-  const ks = PLATFORM === "kuaishou", dy = PLATFORM === "douyin", sph = PLATFORM === "shipinhao", tk = PLATFORM === "tiktok";
-  const pubType = $("pub-type");
-  if (pubType) {
-    const before = pubType.value;
-    if (tk) pubType.innerHTML = '<option value="video">视频</option>';
-    else if (![...pubType.options].some(o => o.value === "images")) {
-      pubType.innerHTML = '<option value="images">图文（图集）</option><option value="video">视频</option>';
-      pubType.value = before === "video" ? "video" : "images";
-    }
-    if (tk) pubType.value = "video";
-    if (pubType.value !== before) onPubType();
-  }
+  const ks = PLATFORM === "kuaishou", dy = PLATFORM === "douyin", sph = PLATFORM === "shipinhao",
+        tk = PLATFORM === "tiktok", bili = PLATFORM === "bilibili";
   const pubSub = $("pub-head-sub");
+  if ($("pub-ai-decl")) enhanceSelect($("pub-ai-decl"));
   if (pubSub) pubSub.textContent = dy ? "上传图集 / 视频到抖音创作平台(实验性)"
     : ks ? "上传图集 / 视频到快手创作平台(实验性)"
     : sph ? "上传视频到视频号助手(实验性)"
-    : tk ? "上传视频到 TikTok Studio(实验性)" : "上传图集 / 视频到小红书(实验性)";
-  if ($("pub-head-lead")) $("pub-head-lead").textContent = (ks || dy || sph || tk) ? "发布作品" : "发布笔记";
-  if ($("pub-title")) $("pub-title").placeholder = tk ? "视频说明的首行标题" : (ks || dy || sph) ? "给作品起个标题" : "给笔记起个标题";
+    : tk ? "上传视频到 TikTok Studio(实验性)"
+    : bili ? "上传视频到 B站(经 biliup 投稿)"
+    : "上传图集 / 视频到小红书(实验性)";
+  if ($("pub-head-lead")) $("pub-head-lead").textContent = bili ? "发布视频" : (ks || dy || sph || tk) ? "发布作品" : "发布笔记";
+  if ($("pub-title")) {
+    $("pub-title").placeholder = bili ? "给视频起个标题" : tk ? "视频说明的首行标题" : (ks || dy || sph) ? "给作品起个标题" : "给笔记起个标题";
+    $("pub-title").maxLength = bili ? 80 : 20;
+  }
+  const pubTitleLabel = $("pub-title-label");
+  if (pubTitleLabel) pubTitleLabel.textContent = bili ? "标题(≤80 字，投稿必填)" : "标题(≤20 字)";
+  // B站与 TikTok 只接受单个视频，切换平台时保留适用的类型
+  const pubType = $("pub-type");
+  if (pubType) {
+    const before = pubType.value;
+    const labels = (bili || tk)
+      ? '<option value="video">视频（单个文件）</option>'
+      : '<option value="images">图文（图集）</option><option value="video">视频</option>';
+    if (pubType.dataset.pf !== PLATFORM) {
+      pubType.innerHTML = labels;
+      pubType.dataset.pf = PLATFORM;
+      pubType.value = (bili || tk || before === "video") ? "video" : "images";
+      onPubType();
+    }
+    if ((bili || tk) && pubType.value !== "video") { pubType.value = "video"; onPubType(); }
+  }
   const pubHintText = dy
     ? "发布通过自动化抖音创作平台完成。首次登录或触发验证时，请在弹出窗口中完成短信验证或扫码；视频上传后还需等待转码。注意：定时发布可能因本人验证而暂停，建议发布时在场。"
     : ks
@@ -1198,6 +1217,8 @@ function applyPlatformUI() {
     ? "发布通过自动化视频号助手完成。视频需等待转码，发布前可能要求补充封面、实名或人脸验证，请在弹出窗口中处理。注意：平台页面改版后可能需要重新适配。"
     : tk
     ? "发布通过账号独立的可见 TikTok Studio 页面完成，目前支持单视频、话题、可见范围、评论、Duet 与 Stitch。提交只点击一次；若显示“结果待确认”，请先到 TikTok Studio 核对，系统不会自动重发。"
+    : bili
+    ? "发布通过 biliup 直传 B站创作中心完成，不开浏览器、不占用指纹环境。每次投稿需 1 个视频文件；若 B站 要求人机验证，任务会停在「结果待确认」，请先核对平台投稿结果并手动处理验证，不要重复投稿。"
     : "发布通过账号独立的可见 Chrome 页面完成。提交只点击一次；若显示“结果待确认”，请先到小红书核对，系统不会自动重发。";
   const pubHint = $("pub-hint");
   if (pubHint) {
@@ -1218,10 +1239,12 @@ function applyPlatformUI() {
   if (wl) wl.textContent = PLATFORM === "xhs"
     ? "笔记 / 创作者主页 / 完整分享文案 / ID"
     : PLATFORM === "kuaishou" ? "作品 / 创作者主页 / 完整分享文案 / ID"
+    : PLATFORM === "bilibili" ? "视频链接 / BV 号 / UP 主空间链接 / UID"
     : "视频 / 账号主页 / 完整分享文案 / ID";
   if ($("w-url")) $("w-url").placeholder = PLATFORM === "xhs"
     ? "直接粘贴整段小红书分享文案，将自动提取笔记或主页链接"
     : PLATFORM === "kuaishou" ? "直接粘贴整段快手分享文案，将自动提取作品或主页链接"
+    : PLATFORM === "bilibili" ? "粘贴 https://www.bilibili.com/video/BVxxxx 或 space.bilibili.com/UID"
     : PLATFORM === "tiktok" ? "直接粘贴整段 TikTok 分享文案，将自动提取视频或主页链接"
     : "直接粘贴整段抖音分享文案，将自动提取视频或主页链接";
   resetWatchTargetState();
@@ -1245,9 +1268,13 @@ function applyPlatformUI() {
     if (["following", "fans", "dm"].includes(HUB_TAB)) switchHubTab("myworks");
   }
   if (PLATFORM === "tiktok" && CURRENT_TAB === "autocomment") switchTab("hub");
+  // B站 已接:扫码登录 / 发布 / 评论监控 / 自动回复(纯 Web API);弹幕未适配
+  document.querySelectorAll(".bili-hide").forEach(e => e.classList.toggle("hidden", PLATFORM === "bilibili"));
+  if (PLATFORM === "bilibili" && ["monitors", "danmaku"].includes(CURRENT_TAB)) switchTab("overview");
   if (PLATFORM !== "tiktok" && CURRENT_TAB === "tiktok-tools") switchTab("accounts");
-  if (PLATFORM === "tiktok" && ["following", "fans", "dm"].includes(HUB_TAB)) switchHubTab("myworks");
-  if (!["douyin", "xhs", "kuaishou", "shipinhao", "tiktok"].includes(PLATFORM) && CURRENT_TAB === "collections") switchTab("overview");
+  if (["tiktok", "bilibili"].includes(PLATFORM) && ["following", "fans", "dm"].includes(HUB_TAB)) switchHubTab("myworks");
+  document.querySelectorAll('[data-hubtab="following"], [data-hubtab="fans"], [data-hubtab="dm"]').forEach(e => e.classList.toggle("hidden", ["bilibili", "tiktok", "shipinhao"].includes(PLATFORM)));
+  if (!["douyin", "xhs", "kuaishou", "shipinhao", "tiktok", "bilibili"].includes(PLATFORM) && CURRENT_TAB === "collections") switchTab("overview");
   // 不支持发布的平台:若正停在该面板则回到总览(当前四平台均支持,兜底保留)
   if (!pfHasPublish(PLATFORM)) {
     const pub = document.querySelector('[data-panel="publish"]');
@@ -1703,6 +1730,116 @@ function pollLogin(tid) {
     } catch (e) { clearTimeout(qrTimer); $("qrstatus").textContent = e.message; }
   };
   tick();
+}
+
+// ─── B站 扫码登录(官方二维码接口,不弹浏览器) ───
+let biliQrTimer = null;
+async function startBiliLogin() {
+  ++biliTvGeneration;
+  clearTimeout(biliQrTimer);
+  if ($("cookiebox")) $("cookiebox").style.display = "none";
+  $("qrbox").style.display = "block";
+  if ($("biliqr")) $("biliqr").style.display = "none";
+  $("qrstatus").textContent = "正在申请 B站 登录二维码…";
+  try {
+    const res = await api("/api/login/bilibili/qr/start", { method: "POST" });
+    $("biliqr-img").src = res.image;
+    $("biliqr").style.display = "block";
+    $("qrstatus").innerHTML = `${ic("i-qr")} 请用 <b>B站 App</b> 扫码，手机确认后自动创建账号。`;
+    pollBiliLogin(res.task_id);
+  } catch (e) {
+    $("qrstatus").textContent = "申请二维码失败: " + e.message;
+    toast("B站 登录二维码申请失败:" + e.message, "err");
+  }
+}
+function pollBiliLogin(tid) {
+  clearTimeout(biliQrTimer);
+  const tick = async () => {
+    let next = 2000;
+    try {
+      const res = await api("/api/login/bilibili/qr/poll?task_id=" + encodeURIComponent(tid));
+      if (res.status === "waiting") {
+        $("qrstatus").innerHTML = `${ic("i-qr")} 等待扫码… 用 B站 App 扫描上方二维码`;
+      } else if (res.status === "scanned") {
+        $("qrstatus").innerHTML = `${ic("i-check")} 已扫码，请在手机上点「确认登录」`;
+      } else if (res.status === "confirmed") {
+        $("qrstatus").textContent = "登录成功 ✓ " + (res.nickname || "");
+        toast("B站 登录成功 " + (res.nickname || ""), "ok");
+        if ($("biliqr")) $("biliqr").style.display = "none";
+        setTimeout(() => { $("qrbox").style.display = "none"; }, 700);
+        refreshAccounts();
+        return;
+      } else if (res.status === "expired") {
+        $("qrstatus").textContent = "二维码已过期，请重新点击「B站扫码登录」";
+        if ($("biliqr")) $("biliqr").style.display = "none";
+        toast("B站 二维码已过期,请重试", "err");
+        return;
+      } else if (res.status === "error") {
+        $("qrstatus").textContent = "登录出错: " + (res.error || "");
+        toast("B站 登录出错:" + (res.error || ""), "err");
+        return;
+      }
+    } catch (e) {
+      next = 3000;
+    }
+    biliQrTimer = setTimeout(tick, next);
+  };
+  biliQrTimer = setTimeout(tick, 1200);
+}
+
+// 原账号TV授权升级：只更新所选账号，不创建账号、不触发投稿。
+let biliTvGeneration = 0;
+async function startBiliTvAuthorization(accountId) {
+  const generation = ++biliTvGeneration;
+  clearTimeout(biliQrTimer);
+  if ($("cookiebox")) $("cookiebox").style.display = "none";
+  $("qrbox").style.display = "block";
+  $("biliqr").style.display = "none";
+  $("qrstatus").textContent = "正在申请原账号的 B站投稿授权二维码…";
+  $("qrbox").scrollIntoView({ block: "center", behavior: "smooth" });
+  try {
+    const res = await api(`/api/accounts/${Number(accountId)}/bilibili/tv-qr/start`, { method: "POST" });
+    if (generation !== biliTvGeneration) return;
+    $("biliqr-img").src = res.image;
+    $("biliqr").style.display = "block";
+    $("qrstatus").textContent = `请用原账号的 B站 App 扫码并确认，绑定账号 #${Number(accountId)}。本操作不投稿。`;
+    const deadline = Date.now() + Math.min(Number(res.expires_in) || 180, 180) * 1000;
+    const tick = async () => {
+      if (generation !== biliTvGeneration) return;
+      if (Date.now() >= deadline) {
+        $("biliqr").style.display = "none";
+        $("qrstatus").textContent = "投稿授权二维码已过期，请重新点击「投稿授权」。";
+        return;
+      }
+      try {
+        const result = await api(`/api/accounts/${Number(accountId)}/bilibili/tv-qr/poll?task_id=${encodeURIComponent(res.task_id)}`);
+        if (generation !== biliTvGeneration) return;
+        if (result.status === "confirmed") {
+          $("biliqr").style.display = "none";
+          $("qrstatus").textContent = "原账号投稿授权已保存，未执行投稿。";
+          toast("B站原账号授权已更新，未投稿", "ok");
+          refreshAccounts();
+          return;
+        }
+        if (result.status === "expired" || result.status === "error") {
+          $("biliqr").style.display = "none";
+          $("qrstatus").textContent = result.error || "授权已结束，请重新点击「投稿授权」。";
+          return;
+        }
+        $("qrstatus").textContent = result.status === "scanned"
+          ? "已扫码，请在手机确认；只允许绑定原账号。"
+          : "等待 B站 App 扫码并确认；本操作不会投稿。";
+      } catch (e) {
+        $("biliqr").style.display = "none";
+        $("qrstatus").textContent = "授权核验未完成: " + e.message + "；未触发投稿，请重新发起授权。";
+        return;
+      }
+      biliQrTimer = setTimeout(tick, 2000);
+    };
+    biliQrTimer = setTimeout(tick, 1200);
+  } catch (e) {
+    if (generation === biliTvGeneration) $("qrstatus").textContent = "申请投稿授权失败: " + e.message;
+  }
 }
 
 // ─── 创作者登录(自有账号评论模式用) ───
@@ -2481,7 +2618,9 @@ async function refreshAccounts() {
     const checkLine = environmentCheck && environmentCheck.enabled
       ? `<div class="mut" style="font-size:11px;margin-top:2px">环境体检 <span class="pill ${environmentCheck.required ? "pending" : "active"}">${environmentCheck.required ? "待打开" : "已提示"}</span>${environmentCheck.last_opened_at ? ` · ${new Date(environmentCheck.last_opened_at).toLocaleString()}` : " · 新环境首次启动自动打开"}</div>`
       : "";
-    const reloginButton = isXhs && !a.has_read_login
+    const reloginButton = a.platform === "bilibili"
+      ? `<button class="ghost sm" onclick="startBiliTvAuthorization(${a.id})" title="仅更新原账号凭据，不新建账号">重新扫码授权</button>`
+      : isXhs && !a.has_read_login
       ? `<button class="sm warning-action" onclick="relogin(${a.id},'read')">补读取登录</button>`
       : (a.status === "invalid"
           ? `<button class="sm warning-action" onclick="relogin(${a.id})">重新登录</button>`
@@ -2511,6 +2650,7 @@ async function refreshAccounts() {
         <div data-account-actions>
         ${reloginButton}
         ${creatorLoginButton}
+        ${a.platform === "bilibili" ? `<button class="ghost sm" onclick="startBiliTvAuthorization(${a.id})" title="给原账号更新投稿授权，不新建账号、不自动投稿">投稿授权</button>` : ""}
         <button class="ghost sm" onclick="refreshProfile(${a.id})">刷新资料</button>
         <button class="ghost sm" onclick="openAccountHub(${a.id})" title="查看该账号自己的作品与数据">本账号管理</button>
         <button class="ghost sm" onclick="openAccountBrowser(${a.id})" title="用该账号登录态弹出真实浏览器窗口,手动收发私信 / 维护 / 抓接口(关窗即保存)">打开浏览器</button>
@@ -3105,6 +3245,7 @@ function populateHubAccounts() {
   sel.value = HUB_ACC;
   if (sel._csSync) sel._csSync();
   refreshHubSummary();   // 账号列表/选中账号变了(含切平台)→ 立刻刷新计数徽章
+  refreshPlatformWorkSync();
 }
 function onHubAcc() {
   const sel = $("hub-acc"); if (!sel) return;
@@ -3123,7 +3264,7 @@ function onHubAcc() {
 }
 // 面板内子标签(我的作品/关注/粉丝/私信)切换
 function switchHubTab(name) {
-  if (PLATFORM === "tiktok" && ["following", "fans", "dm"].includes(name)) name = "myworks";
+  if (["tiktok", "bilibili", "shipinhao"].includes(PLATFORM) && ["following", "fans", "dm"].includes(name)) name = "myworks";
   HUB_TAB = name;
   try { localStorage.setItem("dym-hubtab", name); } catch (e) {}
   document.querySelectorAll("[data-hubpanel]").forEach(p => { p.style.display = p.dataset.hubpanel === name ? "" : "none"; });
@@ -3222,15 +3363,17 @@ function workLink(platform, id) {
   if (platform === "xhs") return "https://www.xiaohongshu.com/explore/" + id;
   if (platform === "kuaishou") return "https://www.kuaishou.com/short-video/" + id;
   if (platform === "shipinhao") return "https://channels.weixin.qq.com/platform/post/list";
+  if (platform === "bilibili") return "https://www.bilibili.com/video/" + id;
   if (platform === "tiktok") {
     const account = ACCOUNTS.find(a => String(a.id) === String(HUB_ACC));
     const author = String(account?.douyin_id || "").replace(/^@/, "");
     return author ? `https://www.tiktok.com/@${encodeURIComponent(author)}/video/${id}`
       : `https://www.tiktok.com/search?q=${id}`;
   }
-  return "https://www.douyin.com/video/" + id;
+  if (platform === "douyin") return "https://www.douyin.com/video/" + id;
+  return "";
 }
-function openWork(platform, id) { try { window.open(workLink(platform, id), "_blank", "noopener"); } catch (e) {} }
+function openWork(platform, id) { try { const url = workLink(platform, id); if (url) window.open(url, "_blank", "noopener"); } catch (e) {} }
 function workCard(w) {
   const oc = `onclick="openWork(${jsArg(w.platform)},${jsArg(w.item_id)})"`;
   // 图裂时回退占位(onerror 换成灰底图标),避免绝对角标压到标题
@@ -3267,15 +3410,77 @@ function monitorOwnWorkDanmaku(itemId, accountId) {
   if ($("d-w-acc") && accountId) $("d-w-acc").value = String(accountId);
   toast("已填入作品 ID，请确认后开始弹幕监控", "info", 5000);
 }
+let PLATFORM_WORK_SYNC_TIMER = null;
+let PLATFORM_WORK_SYNC_REQUEST = 0;
+function renderPlatformWorkSync(job) {
+  const box = $("platform-work-sync-status"), btn = $("platform-work-sync-btn");
+  if (!box || !btn) return;
+  const supported = ["douyin", "xhs", "kuaishou", "shipinhao", "tiktok", "bilibili"].includes(PLATFORM);
+  btn.hidden = false;
+  const active = ["queued", "running"].includes(job.status);
+  btn.disabled = !supported || active;
+  btn.textContent = active ? "本平台同步进行中" : "同步本平台全部账号作品";
+  if (!supported) {
+    box.hidden = false;
+    box.textContent = "当前平台尚未接入作品同步";
+    btn.title = box.textContent;
+    return;
+  }
+  btn.title = "";
+  box.hidden = job.status === "idle" && PLATFORM !== "bilibili";
+  if (box.hidden) { box.textContent = ""; return; }
+  const scope = PLATFORM === "bilibili" ? "B站仅同步空间公开视频，最多5页（150条），不保证全历史；未返回的旧作品不会删除。" : "";
+  if (job.status === "idle") { box.textContent = scope; return; }
+  const labels = { queued: "排队中", running: "同步中", completed: "已结束", canceled: "已取消", pending: "等待", failed: "失败", deferred: "暂缓/跳过" };
+  box.innerHTML = `<div><b>${esc(PF_NAME[job.platform] || job.platform)} · ${labels[job.status] || "同步"}</b>：已处理 ${Number(job.processed) || 0}/${Number(job.total) || 0}，成功 ${Number(job.succeeded) || 0}，失败 ${Number(job.failed) || 0}，暂缓/跳过 ${Number(job.deferred) || 0}（不计成功）</div>`
+    + (job.total ? `<ul style="margin:8px 0;max-height:240px;overflow:auto">${(job.results || []).map(row => `<li>${esc(row.nickname || ("账号#" + row.account_id))}：${row.status === "completed" ? "成功" : labels[row.status] || "等待"}${row.status === "completed" ? `，读取 ${Number(row.fetched) || 0} 条，新增 ${Number(row.added) || 0} 条` : ""}${row.error || row.reason || row.message ? " · " + esc(row.error || row.reason || row.message) : ""}</li>`).join("")}</ul>` : "<div>当前平台没有账号，未执行同步。</div>")
+    + (scope ? `<div>${esc(scope)}</div>` : "")
+    + "<div>任务状态仅在当前服务进程内保留，服务重启后丢失，无法跨重启恢复；暂缓或失败不会自动重试。</div>";
+}
+async function refreshPlatformWorkSync() {
+  clearTimeout(PLATFORM_WORK_SYNC_TIMER);
+  const platform = PLATFORM, request = ++PLATFORM_WORK_SYNC_REQUEST;
+  if (!["douyin", "xhs", "kuaishou", "shipinhao", "tiktok", "bilibili"].includes(platform)) {
+    renderPlatformWorkSync({ status: "idle" }); return;
+  }
+  try {
+    const job = await api("/api/platform-work-sync/" + platform);
+    if (platform !== PLATFORM || request !== PLATFORM_WORK_SYNC_REQUEST) return;
+    renderPlatformWorkSync(job);
+    if (["queued", "running"].includes(job.status)) {
+      PLATFORM_WORK_SYNC_TIMER = setTimeout(refreshPlatformWorkSync, 1500);
+    } else if (job.status === "completed") {
+      refreshMyWorks(); refreshHubSummary();
+    }
+  } catch (e) {
+    if (platform !== PLATFORM || request !== PLATFORM_WORK_SYNC_REQUEST) return;
+    const box = $("platform-work-sync-status");
+    if (box) { box.hidden = false; box.textContent = "获取平台同步状态失败：" + e.message; }
+    PLATFORM_WORK_SYNC_TIMER = setTimeout(refreshPlatformWorkSync, 5000);
+  }
+}
+async function syncPlatformWorks(btn) {
+  const platform = PLATFORM;
+  if (!["douyin", "xhs", "kuaishou", "shipinhao", "tiktok", "bilibili"].includes(platform)) {
+    renderPlatformWorkSync({ status: "idle" }); return;
+  }
+  await withBusy(btn, "启动中", async () => {
+    try {
+      await api("/api/platform-work-sync/" + platform, { method: "POST" });
+    } catch (e) { toast("平台同步启动失败：" + e.message, "err"); }
+  });
+  if (platform === PLATFORM) refreshPlatformWorkSync();
+}
 async function syncMyWorks() {
   if (!HUB_ACC) { toast("请先选择账号", "err"); return; }
   await withBusy(evtBtn(), "同步中", async () => {
     try {
       const r = await api("/api/accounts/" + HUB_ACC + "/works/sync", { method: "POST" });
       if (r.skipped) { toast(`同步暂缓:${r.reason || "操作间隔尚未结束"}`, "info", 5000); return; }
+      if (r.message) { toast(r.message, "info", 5000); return; }
       toast(`同步完成:抓到 ${Number(r.fetched) || 0} 条,新增 ${Number(r.added) || 0}${transportSourceSuffix(r.source)}`, "ok");
     }
-    catch (e) { toast("同步失败:" + e.message, "err"); }
+    catch (e) { toast("同步失败:" + (e.detail?.message || e.message), "err"); }
   });
   refreshMyWorks();
 }
@@ -4529,6 +4734,7 @@ async function testProxy(id) {
   finally { btn.disabled = false; btn.textContent = old; refreshAccounts(); }
 }
 async function relogin(id, scope = "auto") {
+  if (ACCOUNTS.find(a => Number(a.id) === Number(id))?.platform === "bilibili") return startBiliTvAuthorization(id);
   const btn = evtBtn();
   await withBusy(btn, "启动中", async () => {
     try {
@@ -5256,6 +5462,7 @@ function downloadShareLink(button = null) { return runShareDownload(true, button
 
 // ─── 通知渠道 ───
 const N_TEMPLATES = {
+  smtp: JSON.stringify({host: "smtp.example.com", port: 465, security: "ssl", username: "", password: "", from: "", to: "self", event_publish: true, event_human: true, event_interactions: false, interaction_comments: true, interaction_replies: true, interaction_followers: true, interaction_likes: true}, null, 2),
   bark: '{\n  "key": "你的Bark设备key",\n  "server": "https://api.day.app"\n}',
   dingtalk: '{\n  "webhook": "https://oapi.dingtalk.com/robot/send?access_token=xxx",\n  "secret": "加签密钥(可选)",\n  "keyword": "关键词(可选)"\n}',
   telegram: '{\n  "bot_token": "123:abc",\n  "chat_id": "你的chat_id"\n}',
@@ -5287,13 +5494,19 @@ async function refreshChannels() {
   CHANNELS = cs;
   $("n-table").querySelector("tbody").innerHTML = cs.map(c => `<tr>
     <td>${esc(c.name)} <span class="mut">${c.type}</span></td>
-    <td><span class="pill ${c.enabled ? "active" : "invalid"}">${c.enabled ? "启用" : "停用"}</span></td>
+    <td><span class="pill ${c.enabled ? "active" : "invalid"}">${c.enabled ? "启用" : "停用"}</span>
+      <div class="mut" style="margin-top:8px;display:flex;gap:10px;flex-wrap:wrap">
+        ${[["event_human","人工介入",true],["event_publish","发布结果",true],["event_interactions","互动邮件",false]].map(([key,label,fallback]) => `<label><input type="checkbox" ${((c.config || {})[key] ?? fallback) === true ? "checked" : ""} onchange="setChannelEvent(${c.id},'${key}',this.checked)"> ${label}</label>`).join("")}
+      </div>
+      ${(c.config || {}).event_interactions === true ? `<div class="mut" style="margin-top:6px;display:flex;gap:10px;flex-wrap:wrap">${[["interaction_comments","评论"],["interaction_replies","回复"],["interaction_followers","粉丝数量增加"],["interaction_likes","点赞数量增加"]].map(([key,label]) => `<label><input type="checkbox" ${(c.config || {})[key] !== false ? "checked" : ""} onchange="setChannelEvent(${c.id},'${key}',this.checked)"> ${label}</label>`).join("")}</div>` : ""}
+      <div class="mut" style="margin-top:6px">互动：已有监测任务的新评论/回复及可采集数量增量；不是平台即时推送。关闭互动不影响发布提醒。</div>
+    </td>
     <td class="acttd">
       <button class="ghost sm" onclick="editChannel(${c.id})">编辑</button>
       <button class="ghost sm" onclick="testChannel(${c.id})">测试</button>
       <button class="ghost sm" onclick="toggleChannel(${c.id}, ${!c.enabled})">${c.enabled ? "停用" : "启用"}</button>
       <button class="ghost sm danger" onclick="delChannel(${c.id})">${ic("i-trash")}删除</button>
-    </td></tr>`).join("") || empty(3, "还没有通知渠道", "i-bell", "配置 Bark、钉钉或 Telegram，接收新作品与评论提醒。", "notifications");
+    </td></tr>`).join("") || empty(3, "还没有通知渠道", "i-bell", "配置邮件 SMTP、Bark、钉钉或 Telegram；人工介入、发布结果和互动提醒可独立开关。", "notifications");
 }
 async function refreshWebhooks() {
   if (!$("wh-table")) return;
@@ -5394,6 +5607,14 @@ async function editChannel(id, draft = null) {
   });
   if (value === null) return;
   toast("通知渠道已更新", "ok"); refreshChannels();
+}
+async function setChannelEvent(id, key, enabled) {
+  if (!["event_human", "event_publish", "event_interactions", "interaction_comments", "interaction_replies", "interaction_followers", "interaction_likes"].includes(key)) return;
+  try {
+    await api(`/api/notifications/${id}`, {method: "PUT", headers: {"Content-Type": "application/json"}, body: JSON.stringify({config: {[key]: enabled}})});
+    toast("通知开关已保存", "ok");
+  } catch (e) { toast("通知设置失败: " + e.message, "err"); }
+  await refreshChannels();
 }
 async function testChannel(id) {
   const btn = event.target.closest("button"); btn.disabled = true; btn.textContent = "发送中…";
@@ -5636,7 +5857,7 @@ function renderCollectionJobs() {
       (sourceValues.length > 5 ? `<span class="meta-chip more">+${sourceValues.length - 5}</span>` : "");
     const canCancel = ["pending", "running"].includes(job.status);
     const canRetry = ["done", "partial", "failed", "canceled"].includes(job.status);
-    const canEdit = canRetry && ["douyin", "xhs", "kuaishou", "shipinhao", "tiktok"].includes(job.platform);
+    const canEdit = canRetry && ["douyin", "xhs", "kuaishou", "shipinhao", "tiktok", "bilibili"].includes(job.platform);
     const errorText = collectionLastError(job);
     const sortLabel = { general: "综合", latest: "最新", most_liked: "最多点赞" }[job.search_sort] || "综合";
     const timeLabel = { all: "不限时间", day: "一天内", week: "一周内", half_year: "半年内" }[job.publish_time] || "不限时间";
@@ -5661,7 +5882,7 @@ function renderCollectionJobs() {
 }
 async function refreshCollections() {
   const isCurrent = beginViewRequest("collections");
-  if (!$("collection-job-table") || !["douyin", "xhs", "kuaishou", "shipinhao", "tiktok"].includes(PLATFORM)) return;
+  if (!$("collection-job-table") || !["douyin", "xhs", "kuaishou", "shipinhao", "tiktok", "bilibili"].includes(PLATFORM)) return;
   try {
     const requestedPlatform = PLATFORM;
     const jobs = await api("/api/collections?platform=" + encodeURIComponent(requestedPlatform));
@@ -7377,7 +7598,7 @@ async function refreshComments(resetPage = false) {
     <td class="mut comment-user watch-record-user" data-label="用户"><div>${esc(r.user_nickname || "")}${r.ip_label ? ` · ${esc(r.ip_label)}` : ""}</div>${r.user_sec_uid ? `<div class="comment-user-sec" title="${esc(r.user_sec_uid)}">sec_uid: ${esc(r.user_sec_uid)}</div>` : ""}</td>
     <td class="mut num watch-record-likes" data-label="赞">${fmtNum(r.like_count)}</td>
     <td class="watch-record-time">${watchRecordTimeMarkup("comment", r)}</td>
-    <td class="acttd watch-record-actions"><button class="ghost sm danger" onclick="delComment(${r.id})">${ic("i-trash")}删除</button></td>
+    <td class="acttd watch-record-actions">${r.platform === "bilibili" ? `<button class="ghost sm" onclick="replyComment(${r.id})" title="直接在这条评论下回复">${ic("i-msg")}回复</button> ` : ""}<button class="ghost sm danger" onclick="delComment(${r.id})">${ic("i-trash")}删除</button></td>
   </tr>`;
   }).join("") || empty(6, "暂无评论", "i-msg", "添加评论监控后,抓到的新评论会显示在这里,并可推送通知");
   updateCommentSelBar(); renderCommentPager(meta);
@@ -7385,6 +7606,28 @@ async function refreshComments(resetPage = false) {
 async function delComment(id) {
   try { await api("/api/comments/" + id, { method: "DELETE" }); refreshComments(); }
   catch (e) { toast("删除失败:" + e.message, "err"); }
+}
+// 人工回复(B站 走 Web API;其他平台后端会明确报错)
+async function replyComment(id) {
+  const text = await uiPrompt({
+    title: "回复这条评论",
+    hint: "内容会直接发布到平台，发出后无法撤回。",
+    value: "", multiline: true, rows: 4,
+  });
+  if (text === null) return;
+  const value = String(text || "").trim();
+  if (!value) { toast("回复内容不能为空", "err"); return; }
+  INFLIGHT++;
+  try {
+    const res = await api(`/api/comments/${id}/reply`, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text: value }),
+    });
+    toast(res && res.rpid ? "回复已发送" : "回复已提交", "ok");
+    refreshComments();
+  } catch (e) {
+    toast("回复失败:" + e.message, "err");
+  } finally { INFLIGHT--; }
 }
 async function clearComments() {
   if (!await uiConfirm({ title: "清空评论", message: "清空所有评论记录?", okText: "清空", danger: true })) return;
@@ -7538,12 +7781,15 @@ document.addEventListener("keydown", e => {
 // ─── 多平台发布 ───
 function populatePubAcc() {
   const sel = $("pub-acc"); if (!sel) return;
-  // 小红书发布需创作者号;抖音 / 快手发布有登录态即可(走浏览器自动化)
+  // 小红书发布需创作者号;抖音 / 快手 / 视频号 / B站 有登录态即可
   const list = PLATFORM === "xhs" ? ACCOUNTS.filter(a => a.has_creator) : ACCOUNTS;
   const ph = list.length ? "选择发布账号"
     : (PLATFORM === "kuaishou" ? "请先完成「快手扫码登录」"
       : PLATFORM === "douyin" ? "请先完成「抖音扫码/创作者登录」"
-      : PLATFORM === "tiktok" ? "请先完成「TikTok 登录」" : "请先完成「小红书创作者登录」");
+      : PLATFORM === "tiktok" ? "请先完成「TikTok 登录」"
+      : PLATFORM === "bilibili" ? "请先完成「B站扫码登录」"
+      : ACCOUNTS.length ? "已有账号只有抓取登录,发布需再点「小红书创作者登录」"
+      : "请先完成「小红书创作者登录」");
   sel.innerHTML = accOptions(list, ph);
   if (list.length) sel.value = String(list[0].id);
 }
@@ -7605,7 +7851,8 @@ function publishFormPayload() {
     allow_save: $("pub-allowsave") ? $("pub-allowsave").value !== "0" : true,
     allow_comment: tiktok ? $("pub-tk-comment").value !== "0" : true,
     allow_duet: tiktok ? $("pub-tk-duet").value !== "0" : true,
-    allow_stitch: tiktok ? $("pub-tk-stitch").value !== "0" : true };
+    allow_stitch: tiktok ? $("pub-tk-stitch").value !== "0" : true,
+    ai_declaration: $("pub-ai-decl") ? $("pub-ai-decl").value : "none" };
 }
 async function addPublish() {
   if (PUB_SUBMITTING) return;
@@ -7669,6 +7916,7 @@ async function editPublish(id) {
       allow_comment: $("ep-tk-comment") ? $("ep-tk-comment").value !== "0" : true,
       allow_duet: $("ep-tk-duet") ? $("ep-tk-duet").value !== "0" : true,
       allow_stitch: $("ep-tk-stitch") ? $("ep-tk-stitch").value !== "0" : true,
+      ai_declaration: $("ep-ai-decl") ? $("ep-ai-decl").value : "none",
     });
     $("ui-body").innerHTML = `
       <div><label class="field" for="ep-account">发布账号</label>
@@ -7681,6 +7929,8 @@ async function editPublish(id) {
         <input id="ep-topics" value="${esc(task.topics || "")}" placeholder="逗号分隔，不用带 #"></div>
       <div><label class="field" for="ep-when">定时发布</label>
         <input type="datetime-local" id="ep-when" aria-label="定时发布（留空=尽快发）"></div>
+      <div><label class="field" for="ep-ai-decl">内容声明</label>
+        <select id="ep-ai-decl"><option value="none">无需声明</option><option value="ai_generated">内容由 AI 生成（加平台标识）</option></select></div>
       ${task.platform === "shipinhao" ? `<div><label class="field" for="ep-location">位置</label>
         <input id="ep-location" value="${esc(task.location || "")}" placeholder="城市或地点名"></div>` : ""}
       ${task.platform === "douyin" ? `<fieldset class="publish-permissions">
@@ -7708,7 +7958,8 @@ async function editPublish(id) {
     if ($("ep-tk-comment")) $("ep-tk-comment").value = task.allow_comment === false ? "0" : "1";
     if ($("ep-tk-duet")) $("ep-tk-duet").value = task.allow_duet === false ? "0" : "1";
     if ($("ep-tk-stitch")) $("ep-tk-stitch").value = task.allow_stitch === false ? "0" : "1";
-    ["ep-account", "ep-visibility", "ep-allowsave", "ep-tk-comment", "ep-tk-duet", "ep-tk-stitch"].forEach(key => { const el = $(key); if (el) enhanceSelect(el); });
+    if ($("ep-ai-decl")) $("ep-ai-decl").value = task.ai_declaration || "none";
+    ["ep-account", "ep-visibility", "ep-allowsave", "ep-tk-comment", "ep-tk-duet", "ep-tk-stitch", "ep-ai-decl"].forEach(key => { const el = $(key); if (el) enhanceSelect(el); });
     enhanceDateTime($("ep-when"));
     _uiOpen("编辑发布任务", `${task.media_count} 个附件保持不变。调整文案、账号、预约时间与权限。`, {
       okText: "保存修改", wide: true, icon: "i-send",
@@ -7732,7 +7983,7 @@ async function refreshPublish() {
   PUBLISH_TASKS = rows;
   if ($("tb-pub")) $("tb-pub").textContent = rows.length;
   $("pub-table").innerHTML = rows.map(t => `<tr>
-    <td class="wrap" style="max-width:220px">${esc(t.title || "(无标题)")}</td>
+    <td class="wrap" style="max-width:220px">${esc(t.title || "(无标题)")}${t.ai_declaration === "ai_generated" ? ` <span class="pill" title="已声明：内容由 AI 生成">AI 声明</span>` : ""}</td>
     <td>${t.media_type === "video" ? "视频" : "图文"}</td>
     <td class="num">${t.media_count}</td>
     <td>${t.source_platform ? esc(t.source_platform) + " 转发" : "手动"}</td>
@@ -7744,6 +7995,7 @@ async function refreshPublish() {
       ${t.status === "uncertain" ? `<button class="ghost sm" onclick="resolveTaskResult('publishes',${t.id})">核对结果</button>` : t.status === "publishing" ? `<span class="mut">执行中，请等待结果</span>` : `<button class="ghost sm danger" onclick="delPublish(${t.id})">${ic("i-trash")}删除</button>`}
     </td></tr>`).join("") || empty(7, "暂无发布任务", "i-send",
       PLATFORM === "kuaishou" ? "上传图集/视频加入队列(发布到快手创作平台)"
+      : PLATFORM === "bilibili" ? "上传视频加入队列(经 biliup 投稿到 B站)"
       : PLATFORM === "douyin" ? "上传图集/视频加入队列(发布到抖音创作平台)"
       : PLATFORM === "tiktok" ? "上传单个视频加入队列(发布到 TikTok Studio)"
       : "上传图集/视频加入队列,或在抖音作品上点「发小红书」转发过来");
@@ -8013,7 +8265,7 @@ let AC_TASKS = [];
 
 function acKindOptions() {
   if ($("ac-mode").value === "auto_comment") {
-    let html = '<option value="creator">指定博主</option>';
+    let html = `<option value="creator">${PLATFORM === "bilibili" ? "指定 UP 主" : "指定博主"}</option>`;
     if (PLATFORM === "xhs") html += '<option value="keyword">搜索关键词</option>';
     return html;
   }
@@ -8027,13 +8279,16 @@ function onAcMode() {
   onAcKind();
 }
 function onAcKind() {
-  const mode = $("ac-mode").value, kind = $("ac-kind").value, xhs = PLATFORM === "xhs";
+  const mode = $("ac-mode").value, kind = $("ac-kind").value;
+  const xhs = PLATFORM === "xhs", bili = PLATFORM === "bilibili";
   let show = true, label = "目标", ph = "";
   if (mode === "auto_reply") {
     if (kind === "self") show = false;
+    else if (bili) { label = "视频链接 / BV 号"; ph = "https://www.bilibili.com/video/BVxxxx 或 b23.tv 短链"; }
     else { label = xhs ? "笔记链接 / id" : "作品链接 / id"; ph = xhs ? "explore 链接 / xhslink / note_id" : "作品链接 / 短链 / 数字 id"; }
   } else {
     if (kind === "keyword") { label = "搜索关键词"; ph = "例如:露营装备 / 口红试色"; }
+    else if (bili) { label = "UP 主空间 / UID"; ph = "space.bilibili.com/UID、UID 或 b23.tv 短链"; }
     else { label = xhs ? "博主主页 / id" : "博主主页 / sec_uid"; ph = xhs ? "主页链接 / xhslink / user_id" : "主页链接 / 短链 / sec_uid"; }
   }
   $("ac-target-wrap").style.display = show ? "" : "none";
@@ -8044,7 +8299,8 @@ function onAcKind() {
 function populateAcAccount() {
   const sel = $("ac-acc"); if (!sel) return;
   const xhs = PLATFORM === "xhs";
-  sel.innerHTML = accOptions(ACCOUNTS, xhs ? "请选择小红书账号(必选)" : "请选择抖音账号(必选)");
+  const pn = PF_NAME[PLATFORM] || "平台";
+  sel.innerHTML = accOptions(ACCOUNTS, xhs ? "请选择小红书账号(必选)" : `请选择${pn}账号(必选)`);
   if (ACCOUNTS.length) sel.value = String(ACCOUNTS[0].id);
   csSyncAll();
 }
@@ -8076,7 +8332,7 @@ async function addCommentRule() {
 let EM_PF = "douyin";
 function emKindOptions() {
   if ($("em-mode").value === "auto_comment") {
-    let h = '<option value="creator">指定博主</option>';
+    let h = `<option value="creator">${EM_PF === "bilibili" ? "指定 UP 主" : "指定博主"}</option>`;
     if (EM_PF === "xhs") h += '<option value="keyword">搜索关键词</option>';
     return h;
   }
@@ -8090,13 +8346,16 @@ function emOnMode() {
   emOnKind();
 }
 function emOnKind() {
-  const mode = $("em-mode").value, kind = $("em-kind").value, xhs = EM_PF === "xhs";
+  const mode = $("em-mode").value, kind = $("em-kind").value;
+  const xhs = EM_PF === "xhs", bili = EM_PF === "bilibili";
   let show = true, label = "目标", ph = "";
   if (mode === "auto_reply") {
     if (kind === "self") show = false;
+    else if (bili) { label = "视频链接 / BV 号"; ph = "视频链接 / BV 号 / b23.tv 短链"; }
     else { label = xhs ? "笔记链接 / id" : "作品链接 / id"; ph = xhs ? "explore / xhslink / note_id" : "作品链接 / 短链 / 数字 id"; }
   } else {
     if (kind === "keyword") { label = "搜索关键词"; ph = "例如:露营装备 / 口红试色"; }
+    else if (bili) { label = "UP 主空间 / UID"; ph = "space.bilibili.com/UID 或 UID"; }
     else { label = xhs ? "博主主页 / id" : "博主主页 / sec_uid"; ph = xhs ? "主页 / xhslink / user_id" : "主页 / 短链 / sec_uid"; }
   }
   $("em-target-wrap").style.display = show ? "" : "none";
@@ -8108,7 +8367,8 @@ function emOnKind() {
 function editRule(id) {
   const r = AC_RULES.find(x => x.id === id); if (!r) return;
   EM_PF = r.platform;
-  const accOpts = accOptions(ACCOUNTS.filter(a => a.platform === EM_PF), EM_PF === "xhs" ? "请选择小红书账号" : "请选择抖音账号");
+  const accOpts = accOptions(ACCOUNTS.filter(a => a.platform === EM_PF),
+    `请选择${PF_NAME[EM_PF] || "平台"}账号`);
   new Promise(res => {
     _uiResolve = res; _uiCancelVal = null;
     _uiGetVal = () => ({
@@ -8626,7 +8886,7 @@ switchTab((() => {
 switchHubTab(HUB_TAB);   // 恢复上次停留的子标签(我的作品/关注/粉丝/私信)
 
 // restore last-selected platform (default: 抖音)
-PLATFORM = (() => { try { const p = localStorage.getItem("dym-pf"); return ["xhs", "douyin", "kuaishou", "shipinhao", "tiktok"].includes(p) ? p : "douyin"; } catch (e) { return "douyin"; } })();
+PLATFORM = (() => { try { const p = localStorage.getItem("dym-pf"); return ["xhs", "douyin", "kuaishou", "shipinhao", "tiktok", "bilibili"].includes(p) ? p : "douyin"; } catch (e) { return "douyin"; } })();
 applyPlatformUI();
 updateTaskQueuePlatformLabel();
 
@@ -8709,3 +8969,62 @@ window.CreatorHubBridge = {
     await Promise.allSettled((refreshers[CURRENT_TAB] || []).map(fn => Promise.resolve().then(() => fn())));
   },
 };
+
+// ─── 人工介入提示(AI / MCP / 引擎遇到平台验证时弹出) ───
+let HUMAN_ACTION = null;
+const HUMAN_SEEN = new Set();
+const HUMAN_SRC = { mcp: "AI / MCP", engine: "自动引擎", web: "工作台" };
+
+function showHumanAction(row) {
+  HUMAN_ACTION = row;
+  if ($("human-action-reason")) $("human-action-reason").textContent = row.reason || "平台要求人工验证";
+  const meta = [];
+  if (row.platform) meta.push("平台:" + (PF_NAME[row.platform] || row.platform));
+  if (row.account_id) meta.push("账号 #" + row.account_id);
+  if (row.source) meta.push("来源:" + (HUMAN_SRC[row.source] || row.source));
+  if ($("human-action-meta")) $("human-action-meta").textContent = meta.join(" · ");
+  const btn = $("human-action-open");
+  if (btn) btn.style.display = row.account_id ? "" : "none";
+  const box = $("human-action-modal");
+  if (box) box.hidden = false;
+}
+function hideHumanAction() { const box = $("human-action-modal"); if (box) box.hidden = true; }
+function humanActionLater() {
+  if (HUMAN_ACTION) HUMAN_SEEN.add(HUMAN_ACTION.id);
+  hideHumanAction();
+}
+async function humanActionOpen() {
+  if (!HUMAN_ACTION || !HUMAN_ACTION.account_id) return;
+  try {
+    await api("/api/accounts/" + HUMAN_ACTION.account_id + "/open-browser", { method: "POST" });
+    toast("浏览器已打开。完成滑块 / 短信 / 扫码后,回来点「我已处理完」", "ok", 7000);
+  } catch (e) { toast("打开浏览器失败:" + e.message, "err", 6000); }
+}
+async function humanActionResolve() {
+  if (!HUMAN_ACTION) return;
+  const row = HUMAN_ACTION;
+  try {
+    if (row.account_id) await api("/api/human-actions/resolve-account/" + row.account_id, { method: "POST" });
+    else await api("/api/human-actions/" + row.id + "/resolve", { method: "POST" });
+    HUMAN_SEEN.add(row.id);
+    HUMAN_ACTION = null;
+    hideHumanAction();
+    toast("已标记为处理完成", "ok");
+  } catch (e) { toast("标记失败:" + e.message, "err", 6000); }
+}
+async function pollHumanActions() {
+  let rows = [];
+  try { rows = await api("/api/human-actions?status=pending"); } catch (e) { return; }
+  const first = (rows || []).find(r => !HUMAN_SEEN.has(r.id));
+  if (!first) {
+    // 队列清空了就把残留的框收起来
+    if (HUMAN_ACTION && !(rows || []).some(r => r.id === HUMAN_ACTION.id)) {
+      HUMAN_ACTION = null; hideHumanAction();
+    }
+    return;
+  }
+  if (HUMAN_ACTION && HUMAN_ACTION.id === first.id) return;
+  showHumanAction(first);
+}
+setTimeout(pollHumanActions, 3000);
+setInterval(pollHumanActions, 10000);

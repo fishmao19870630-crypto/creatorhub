@@ -175,7 +175,8 @@ class XhsWriteOutcome:
 
     def legacy(self) -> tuple[bool, str, str]:
         if self.status == "success":
-            return True, self.result, ""
+            # 成功但带 warn: 前缀的(如 AI 声明没勾上)要把提示带上去
+            return True, self.result, self.error if self.error.startswith("warn:") else ""
         if self.status == "uncertain":
             detail = self.error or "页面提交后未取得明确成功证据，请先到平台核对"
             return False, "", f"write_uncertain:{detail}"
@@ -394,7 +395,7 @@ async def _visible_success(page: Any) -> bool:
 async def _confirm_published_title(page: Any, title: str, interaction: Any,
                                    *, attempts: int = 40) -> bool:
     """Confirm the submitted note is present in creator note management."""
-    title = str(title or "").strip()
+    title = str(title or "")
     if not title:
         return False
     try:
@@ -424,17 +425,27 @@ async def publish_xhs_browser(
         title: str, desc: str, topics: Sequence[str], files: Sequence[str],
         *, timeout_seconds: int = 180,
         visibility: str = "public",
+        ai_declaration: str = "none",
         on_submit: Any = None) -> XhsWriteOutcome:
-    """Submit one note once; never retry or switch transport after submission."""
+    """Submit one note once; never retry or switch transport after submission.
+
+    ai_generated 必须确认「笔记含 AI 合成内容」；ai_best_effort 未确认则警告后继续。
+    """
     try:
         paths = validate_publish_files(media_type, files)
     except ValueError as exc:
         return XhsWriteOutcome("failed", error=str(exc))
-    title = (title or "").strip()[:20]
+    title = title or ""
     tags = [str(topic).strip().lstrip("#") for topic in topics if str(topic).strip()]
-    body = ((desc or "") + (
+    body = (desc or "") + (
         "\n" + " ".join(f"#{tag}" for tag in tags) if tags else ""
-    )).strip()[:1000]
+    )
+    for field, value, limit in (("标题", title, 20), ("正文", body, 1000)):
+        if len(value) > limit:
+            return XhsWriteOutcome(
+                "failed", error=(f"小红书文本长度超限；字段={field}；"
+                                 f"预期长度={len(value)}；上限={limit}；"
+                                 "已停止发布，未截断文案"))
     interaction = mgr.xhs_interaction
     submitted = {"clicked": False}
     evidence = {
@@ -474,7 +485,7 @@ async def publish_xhs_browser(
                         page, "publish.title")
                     return XhsWriteOutcome(
                         "failed", error=f"未找到标题输入框(发布页可能改版)；{diagnostic}")
-                await interaction.type_short(title_input, title)
+                await interaction.type_short(title_input, title, field="title")
             if body:
                 body_input, _ = await _wait_for_visible(
                     page, "publish.body", interaction)
@@ -483,13 +494,29 @@ async def publish_xhs_browser(
                         page, "publish.body")
                     return XhsWriteOutcome(
                         "failed", error=f"未找到正文输入框(发布页可能改版)；{diagnostic}")
-                await interaction.insert_long(body_input, body, page=page)
+                await interaction.insert_long(
+                    body_input, body, page=page, field="body")
 
             try:
                 await _set_publish_visibility(page, interaction, visibility)
             except Exception as exc:
                 return XhsWriteOutcome(
                     "failed", error=f"设置可见范围失败: {exc}")
+
+            # AI 内容声明:小红书「笔记内容声明 → 笔记含 AI 合成内容」
+            declaration_policy = (ai_declaration or "none").strip().lower()
+            declaration_warning = ""
+            if declaration_policy in {"ai_generated", "ai_best_effort"}:
+                from ..declaration import apply_ai_declaration
+                try:
+                    decl_ok = await apply_ai_declaration(page, "xhs")
+                except Exception:
+                    decl_ok = False
+                if not decl_ok:
+                    if declaration_policy == "ai_generated":
+                        return XhsWriteOutcome(
+                            "failed", error="未能确认「笔记含 AI 合成内容」声明，已停止发布，未点击发布按钮。")
+                    declaration_warning = "warn:未能确认小红书原生 AI 声明，已按尽力策略继续发布；请到平台核对并补标。"
 
             publish_button, publish_selector = await _wait_for_visible(
                 page, "publish.submit", interaction)
@@ -539,7 +566,7 @@ async def publish_xhs_browser(
                         ),
                     )
                     if confirmed:
-                        return XhsWriteOutcome("success", result=result)
+                        return XhsWriteOutcome("success", result=result, error=declaration_warning)
                     return XhsWriteOutcome(
                         "uncertain",
                         error=("平台进入了发布成功页，但笔记管理中未找到"

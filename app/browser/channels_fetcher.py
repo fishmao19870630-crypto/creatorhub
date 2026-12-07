@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 from typing import Dict, List, Optional, Set, Tuple
+from urllib.parse import urlsplit
 
 from .identity import Identity
 from .manager import BrowserManager
@@ -75,64 +76,153 @@ def _obj_id(it: dict) -> str:
     return str(_rf(it, "objectId", "exportId", "id", default="") or "")
 
 
+def _channels_profile_route(url: str) -> str:
+    """只返回路由类别，避免诊断中记录地址上的身份参数。"""
+    try:
+        parsed = urlsplit(url)
+        if parsed.scheme != "https" or parsed.hostname != "channels.weixin.qq.com":
+            return "other"
+        path = parsed.path.rstrip("/")
+        if path in ("/login", "/login.html", "/platform/login", "/platform/login.html"):
+            return path
+        if path == "/platform" or path.startswith("/platform/"):
+            return "platform"
+    except ValueError:
+        pass
+    return "other"
+
+
+def _channels_auth_outcome(payload: dict) -> str:
+    """只把明确业务成功/未授权作为证据，不把普通业务错误当掉线。"""
+    if not isinstance(payload, dict):
+        return "unknown"
+    base = payload.get("baseResponse") or payload.get("base_response") or {}
+    containers = [payload] + ([base] if isinstance(base, dict) else [])
+    codes = [str(item[key]).strip().lower()
+             for item in containers
+             for key in ("errCode", "err_code", "ret", "retCode", "code")
+             if key in item and item[key] is not None]
+    if not codes:
+        return "unknown"
+    if all(code in ("0", "ok", "success") for code in codes):
+        return "success"
+    messages = [str(item.get(key, "")).strip().lower()
+                for item in containers
+                for key in ("errMsg", "err_msg", "errmsg", "message", "msg")]
+    if "401" in codes or any(message in {
+        "未登录", "用户未登录", "登录态失效", "登录已过期", "请先登录",
+        "not login", "not logged in", "login required", "login expired", "unauthorized",
+    } for message in messages):
+        return "unauthorized"
+    return "unknown"
+
+
 async def fetch_channels_self_profile(mgr: BrowserManager, identity: Identity,
                                       block_media: bool = False
                                       ) -> Tuple[dict, str]:
-    """拿登录账号(视频号)的资料。打开助手首页,拦截 auth/get_auth_info(或 auth_data)。
-    返回 (finder info dict, error);error == "logged_out" 表示登录态失效。"""
+    """拦截本人认证资料；只有明确未授权或稳定登录路由才报告 logged_out。"""
     result: dict = {}
     error = ""
-    api_seen: list = []
-    page = await mgr.new_page(identity, block_media)
+    auth_seen = 0
+    unauthorized = False
+    response_failed = False
+    navigation_failed = False
+    routes: list = []
+    has_login_btn = None
+    page = None
+    authenticated_user_id = ""
+    session_saved = False
+    identity_mismatch = False
+    expected_user_id = str(getattr(identity, "session_user_id", "") or "").strip()
 
     async def on_response(resp):
-        nonlocal result
-        url = resp.url
-        if "mmfinderassistant-bin" in url and len(api_seen) < 40:
-            p = url.split("?")[0].split("mmfinderassistant-bin")[-1]
-            api_seen.append(f"{resp.status} {p}")
-        if AUTH_API not in url:
-            return
+        nonlocal result, auth_seen, unauthorized, response_failed, authenticated_user_id
+        nonlocal identity_mismatch
         try:
+            parsed = urlsplit(resp.url)
+            if (parsed.scheme != "https" or parsed.hostname != "channels.weixin.qq.com"
+                    or parsed.path not in (
+                        "/cgi-bin/mmfinderassistant-bin/auth/get_auth_info",
+                        "/cgi-bin/mmfinderassistant-bin/auth/auth_data")):
+                return
+            auth_seen += 1
             data = await resp.json()
+            outcome = _channels_auth_outcome(data)
+            if outcome == "unauthorized":
+                unauthorized = True
+                return
+            if outcome != "success" or not 200 <= resp.status < 300:
+                return
+            d = _dig_data(data)
+            finder = _rf(d, "finderUser", "finder", "finderInfo", "finder_info",
+                         "user", default=None) or d
+            if not isinstance(finder, dict):
+                return
+            user_id = str(_rf(finder, "username", "finderUsername", "uid", "id") or "").strip()
+            if (user_id and user_id != "0"
+                    and (finder.get("nickname") or finder.get("nickName"))
+                    and not finder.get("guest") and not finder.get("isGuest")):
+                if expected_user_id and user_id != expected_user_id:
+                    identity_mismatch = True
+                    result = {}
+                    authenticated_user_id = ""
+                    return
+                if not identity_mismatch:
+                    # 认证接口的同账号资料优先于文案、跳转及其他接口错误。
+                    result = {**d, "finderUser": finder}
+                    authenticated_user_id = user_id
         except Exception:
-            return
-        d = _dig_data(data)
-        # finder 信息可能在 data.finderUser / data.finder / data 本身
-        finder = _rf(d, "finderUser", "finder", "finderInfo", default=None) or d
-        if isinstance(finder, dict) and (finder.get("nickname") or finder.get("nickName")):
-            result = d       # 交 parse_self_user 归一(它会再兜底找 finderUser)
+            response_failed = True
 
-    page.on("response", on_response)
-    final_url = ""
-    has_login_btn = None
     try:
-        await page.goto(PLATFORM_URL, wait_until="domcontentloaded", timeout=30000)
-        await page.wait_for_timeout(3500)
-        final_url = page.url
-        if "/login" in final_url or "login.html" in final_url:
-            error = "logged_out"
+        page = await mgr.new_page(identity, block_media)
+        page.on("response", on_response)
+        try:
+            await page.goto(PLATFORM_URL, wait_until="domcontentloaded", timeout=30000)
+        except Exception:
+            navigation_failed = True
+        # 给重定向和异步认证响应有界的完成窗口，不能凭一次登录页快照判失效。
+        for delay in (3500, 1000, 1000):
+            await page.wait_for_timeout(delay)
+            routes.append(_channels_profile_route(page.url))
+            if result:
+                break
         try:
             has_login_btn = await page.get_by_text(
                 "登录", exact=True).first.is_visible(timeout=1200)
         except Exception:
-            has_login_btn = None
-        if has_login_btn is True:
-            result = {}
-            error = "logged_out"
-    except Exception as e:
-        error = f"{e!r}"
-    finally:
-        try:
-            await page.close()
-        except Exception:
             pass
+    except Exception:
+        navigation_failed = True
+    finally:
+        if page is not None:
+            if result and authenticated_user_id:
+                try:
+                    session_saved = await mgr.save_authenticated_session(
+                        identity, scope="web", authenticated_user_id=authenticated_user_id,
+                        context=page.context)
+                except Exception:
+                    pass
+            try:
+                await page.close()
+            except Exception:
+                pass
 
-    if not result and not error:
-        error = "no_profile_data"
     if not result:
-        print(f"[channels_self_profile] err={error} final_url={final_url} login_btn={has_login_btn} "
-              f"api_seen({len(api_seen)})={api_seen[:40]}")
+        stable_login = (not navigation_failed and len(routes) == 3
+                        and routes[0].startswith("/") and len(set(routes)) == 1)
+        if identity_mismatch:
+            error = "identity_mismatch"
+        elif unauthorized or stable_login:
+            error = "logged_out"
+        elif navigation_failed or response_failed or any(route != "platform" for route in routes):
+            error = "indeterminate"
+        else:
+            error = "no_profile_data"
+    print(f"[channels_self_profile] outcome={error or 'authenticated'} "
+          f"auth_responses={auth_seen} unauthorized={unauthorized} "
+          f"response_failed={response_failed} navigation_failed={navigation_failed} "
+          f"routes={routes} login_btn={has_login_btn} session_saved={session_saved}")
     return result, error
 
 

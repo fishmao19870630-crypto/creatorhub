@@ -6,6 +6,7 @@
 """
 from __future__ import annotations
 
+import os
 import shutil
 from dataclasses import dataclass
 from datetime import datetime
@@ -39,7 +40,13 @@ def _identity_tokens(account: DouyinAccount) -> set[tuple[str, str]]:
 
 def duplicate_xhs_account_ids(
         session: Session, account_id: int) -> list[int]:
-    """查找包含 ``account_id`` 的传递性重复账号组。"""
+    """查找包含 ``account_id`` 的传递性重复账号组。
+
+    默认关闭自动合并：workbench 需要「同平台多账号并存」，因此除非显式
+    设置 CREATORHUB_XHS_AUTOMERGE=1，否则不折叠任何账号，直接返回自身。
+    """
+    if os.environ.get("CREATORHUB_XHS_AUTOMERGE", "0") != "1":
+        return [account_id] if account_id else []
     accounts = session.exec(
         select(DouyinAccount).where(DouyinAccount.platform == "xhs")
     ).all()

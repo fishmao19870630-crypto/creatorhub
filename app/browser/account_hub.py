@@ -278,10 +278,19 @@ def _norm_tiktok_work(it: dict) -> Optional[dict]:
 
 
 async def fetch_account_works(mgr: BrowserManager, identity, platform: str, uid: str,
-                              max_scrolls: int = 14) -> Tuple[List[dict], str]:
+                              max_scrolls: int = 14, *, cookie: str = "",
+                              ua: str = "", proxy: str = "", timeout: float = 20.0
+                              ) -> Tuple[List[dict], str]:
     """抓取登录账号自己发布的作品(复用各平台已有的主页拦截抓取)。
     返回 (归一后的作品 dict 列表, error)。需要账号已知自身 uid/sec_uid。
     入参用 identity/platform/uid 原语(由调用方在 session 活跃时取出),避免 ORM 实例失效。"""
+    if platform not in {"douyin", "xhs", "kuaishou", "shipinhao", "tiktok", "bilibili"}:
+        return [], "unsupported:该平台暂不支持同步账号作品"
+    if platform == "bilibili":
+        from ..platforms.bilibili.works import fetch_bilibili_account_works
+        return await fetch_bilibili_account_works(
+            cookie, uid, ua=ua, proxy=proxy, timeout=timeout,
+            max_pages=max_scrolls)
     uid = (uid or "").strip()
     open_url = ""
     if platform == "xhs":
@@ -327,7 +336,7 @@ async def fetch_account_works(mgr: BrowserManager, identity, platform: str, uid:
                                                         max_scrolls=max_scrolls,
                                                         open_url=open_url)
             norm = _norm_ks_work
-        else:
+        elif platform == "douyin":
             items, _author, err = await fetch_videos(mgr, identity, uid, known,
                                                      max_scrolls=max_scrolls)
             norm = _norm_douyin_work
@@ -651,6 +660,8 @@ async def fetch_follows(mgr: BrowserManager, identity, platform: str, uid: str,
     """打开账号自己主页,切到「关注 / 粉丝」并滚动,拦截该页所有同域 XHR/GraphQL,
     启发式抽出用户对象。无公开接口,首版用于标定(日志打 api_seen)。
     返回 (归一后的用户 dict 列表, error)。"""
+    if platform not in {"douyin", "xhs", "kuaishou"}:
+        return [], f"unsupported:当前平台尚未支持关注或粉丝同步:{platform}"
     if platform == "xhs" and not _xhs_visible:
         async with mgr.visible_action(identity):
             return await fetch_follows(
@@ -1208,6 +1219,8 @@ async def fetch_dm_conversations(mgr: BrowserManager, identity, platform: str,
                                  *, _xhs_visible: bool = False
                                  ) -> Tuple[List[dict], str]:
     """打开私信页,拦截会话列表 XHR,启发式抽会话。无公开接口,首版用于标定。"""
+    if platform not in {"douyin", "xhs", "kuaishou"}:
+        return [], f"unsupported:当前平台尚未支持私信同步:{platform}"
     if platform == "xhs":
         from .xhs_im import fetch_conversations as fetch_xhs_conversations
         return await fetch_xhs_conversations(
@@ -1973,6 +1986,8 @@ async def send_dm(mgr: BrowserManager, identity, platform: str, target_uid: str 
                    _xhs_visible: bool = False) -> Tuple[bool, str]:
     """给目标发私信(UI 自动化):打开对方主页 → 点「私信」→ 输入 → 发送。
     ⚠️ 各平台私信入口/选择器差异大,首版尽力而为,失败有诊断。"""
+    if platform not in {"douyin", "xhs", "kuaishou"}:
+        return False, f"unsupported:当前平台尚未支持发送私信:{platform}"
     text = (text or "").strip()
     if not text:
         return False, "空内容"

@@ -163,7 +163,8 @@ def test_accounts_never_share_transport_or_cookies(api_client, monkeypatch):
 
 @pytest.mark.parametrize("media_type", ["image", "video"])
 @pytest.mark.parametrize("visibility,expected", [("public", 0), ("private", 1)])
-def test_api_publish_forwards_visibility_end_to_end(tmp_path, monkeypatch, media_type, visibility, expected):
+@pytest.mark.parametrize("policy", ["none", "ai_generated", "ai_best_effort"])
+def test_api_publish_forwards_visibility_end_to_end(tmp_path, monkeypatch, media_type, visibility, expected, policy):
     media = tmp_path / "fixture.bin"
     media.write_bytes(b"fixture")
     api = Mock()
@@ -176,8 +177,17 @@ def test_api_publish_forwards_visibility_end_to_end(tmp_path, monkeypatch, media
 
     result = asyncio.run(publish.publish_xhs(
         None, None, '{"cookies":[{"name":"a1","value":"fixture"}]}',
-        media_type, "fixture", "fixture", [str(media)], mode="api", visibility=visibility))
+        media_type, "fixture", "fixture", [str(media)], mode="api", visibility=visibility,
+        ai_declaration=policy))
+    if policy == "ai_generated":
+        assert result[0] is False and "原生开关" in result[2]
+        factory.assert_not_called()
+        browser.assert_not_awaited()
+        return
     assert result[0] is True
+    assert result[2].startswith("warn:") == (policy == "ai_best_effort")
+    if policy == "ai_best_effort":
+        assert "声明未确认" in result[2]
     assert api.post_note.call_args.kwargs["privacy_type"] == expected
     api.post_note.assert_called_once()
     api.close.assert_called_once()

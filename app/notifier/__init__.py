@@ -17,6 +17,8 @@ from typing import Dict, List, Tuple
 
 import httpx
 
+from .smtp import send_smtp
+
 TIMEOUT = 12.0
 
 
@@ -65,7 +67,8 @@ async def _send_telegram(cfg: dict, title: str, text: str) -> Tuple[bool, str]:
         return (r.status_code == 200), f"HTTP {r.status_code} {r.text[:80]}"
 
 
-_SENDERS = {"bark": _send_bark, "dingtalk": _send_dingtalk, "telegram": _send_telegram}
+_SENDERS = {"bark": _send_bark, "dingtalk": _send_dingtalk,
+            "telegram": _send_telegram, "smtp": send_smtp}
 CHANNEL_TYPES = tuple(_SENDERS.keys())
 
 

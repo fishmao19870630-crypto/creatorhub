@@ -444,15 +444,25 @@ def _cnum(v) -> int:
 
 def parse_creator_user(d: dict) -> dict:
     """把创作平台 user/info 归一成账号资料(字段名按多种可能兜底)。"""
+    if not isinstance(d, dict):
+        return {}
+    # 只展开本人接口明确的资料容器，不遍历推荐作者或笔记中的任意 user。
+    for key in ("userInfo", "user_info", "basicInfo", "basic_info"):
+        if isinstance(d.get(key), dict):
+            d = {**d, **d[key]}
     def f(*keys):
         for k in keys:
             v = d.get(k)
-            if v not in (None, "", 0):
+            if isinstance(v, (str, int)) and not isinstance(v, bool) and v not in ("", 0):
                 return v
         return ""
+    nickname = str(f("userName", "nickname", "nickName", "name", "nick_name")).strip()
+    if nickname in {"小红书账号", "小红书用户", "小红书创作服务平台", "创作服务平台",
+                    "创作中心", "创作者中心", "首页", "我的", "登录", "立即登录"}:
+        nickname = ""
     return {
-        "nickname": f("userName", "nickname", "name", "nick_name") or "",
-        "sec_uid": str(f("userId", "user_id", "id") or ""),
+        "nickname": nickname[:40],
+        "sec_uid": str(f("userId", "user_id", "userid", "id") or ""),
         "douyin_id": str(f("redId", "red_id", "redNumber") or ""),
         "avatar": f("userImage", "image", "images", "avatar", "userAvatar", "headPhoto") or "",
         "follower_count": _cnum(f("fansCount", "fans", "fansNum", "followerCount")),

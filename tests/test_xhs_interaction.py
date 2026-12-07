@@ -1,6 +1,9 @@
 import asyncio
 import inspect
+import json
 import random
+import shutil
+import subprocess
 import re
 import tempfile
 import unittest
@@ -13,6 +16,8 @@ from app.browser import account_hub, xhs_fetcher
 from app.browser.xhs_interaction import (
     XhsInteractionPolicy,
     XhsVisibleActionGate,
+    XhsTextVerificationError,
+    _READ_EDITOR_TEXT,
 )
 
 
@@ -95,7 +100,7 @@ class _Locator:
         self.calls.append(("type", text, kwargs))
         self.value += text
 
-    async def input_value(self):
+    async def input_value(self, **_kwargs):
         return self.value
 
 
@@ -416,8 +421,9 @@ class XhsInteractionTests(unittest.TestCase):
             self.assertEqual(typed, ["露", "营"])
             self.assertEqual(await locator.input_value(), "露营")
             # Focus, two keypress pauses, then a separate text-review dwell.
-            self.assertEqual(len(sleeps), 4)
-            self.assertTrue(all(0.06 <= delay <= 0.16 for delay in sleeps[:-1]))
+            self.assertEqual(len(sleeps), 5)
+            self.assertTrue(all(0.06 <= delay <= 0.16 for delay in sleeps[:3]))
+            self.assertTrue(0.08 <= sleeps[3] <= 0.18)
             self.assertGreaterEqual(sleeps[-1], 0.765)
 
         asyncio.run(scenario())
@@ -457,9 +463,10 @@ class XhsInteractionTests(unittest.TestCase):
             policy = XhsInteractionPolicy(rng=random.Random(3), sleep=record_sleep)
             await policy.type_short(locator, "你好！")
             self.assertEqual(await locator.input_value(), "你好！")
-            self.assertEqual(len(sleeps), 6)
+            self.assertEqual(len(sleeps), 7)
             self.assertTrue(all(0.06 <= d <= 0.16 for d in sleeps[:4]))
             self.assertTrue(0.2 <= sleeps[4] <= 0.55)
+            self.assertTrue(0.08 <= sleeps[5] <= 0.18)
             self.assertGreater(sleeps[-1], sleeps[4])
 
         asyncio.run(scenario())
@@ -494,6 +501,139 @@ class XhsInteractionTests(unittest.TestCase):
                 call[0] == "type" for call in locator.calls))
 
         asyncio.run(scenario())
+
+    def test_title_maxlength_truncation_is_rejected_without_retyping(self):
+        async def scenario():
+            class LimitedLocator(_Locator):
+                async def press_sequentially(self, text, **kwargs):
+                    await super().press_sequentially(text, **kwargs)
+                    self.value = self.value[:3]
+
+            locator = LimitedLocator(_Page())
+            with self.assertRaises(XhsTextVerificationError) as caught:
+                await XhsInteractionPolicy(sleep=AsyncMock()).type_short(
+                    locator, "四个字符", field="title")
+            self.assertIn("字段=标题", str(caught.exception))
+            self.assertIn("预期长度=4；实际长度=3；首差异位置=3", str(caught.exception))
+            self.assertEqual(sum(call[0] == "type" for call in locator.calls), 4)
+
+        asyncio.run(scenario())
+
+    def test_text_verification_requires_two_consecutive_exact_reads(self):
+        async def scenario():
+            policy = XhsInteractionPolicy(sleep=AsyncMock())
+            locator = _Locator(_Page())
+            expected = "第一段\n第二段\n#露营 #生活\n"
+            locator.input_value = AsyncMock(side_effect=[
+                "第一", expected, "短暂丢字", expected, expected])
+            await policy._verify_text(locator, expected, field="body")
+            self.assertEqual(locator.input_value.await_count, 5)
+            self.assertEqual(policy.sleep.await_count, 4)
+
+        asyncio.run(scenario())
+
+    def test_text_verification_rejects_missing_characters_spaces_and_empty_lines(self):
+        async def scenario():
+            expected = "第一段\n第二段\n#露营 #生活\n"
+            for actual in (
+                    expected[:-1], expected + "\n", expected.replace("二", ""),
+                    expected.replace("#露营", "露营"), " " + expected,
+                    expected.replace("\n", "\n\n", 1)):
+                with self.subTest(actual=repr(actual)):
+                    locator = _Locator(_Page())
+                    locator.input_value = AsyncMock(return_value=actual)
+                    policy = XhsInteractionPolicy(sleep=AsyncMock())
+                    with self.assertRaises(XhsTextVerificationError) as caught:
+                        await policy._verify_text(locator, expected, field="body")
+                    self.assertIn("字段=正文", str(caught.exception))
+                    self.assertIn("预期长度=", str(caught.exception))
+                    self.assertIn("首差异位置=", str(caught.exception))
+                    self.assertNotIn("露营", str(caught.exception))
+                    self.assertEqual(locator.input_value.await_count, 6)
+                    self.assertEqual(policy.sleep.await_count, 5)
+
+        asyncio.run(scenario())
+
+    def test_text_verification_rejects_unstable_reads_even_if_last_read_matches(self):
+        async def scenario():
+            locator = _Locator(_Page())
+            locator.input_value = AsyncMock(side_effect=["缺字", "完整"] * 3)
+            with self.assertRaises(XhsTextVerificationError) as caught:
+                await XhsInteractionPolicy(sleep=AsyncMock())._verify_text(
+                    locator, "完整", field="title")
+            self.assertIn("字段=标题", str(caught.exception))
+            self.assertEqual(locator.input_value.await_count, 6)
+
+        asyncio.run(scenario())
+
+    def test_text_verification_normalizes_only_line_endings(self):
+        async def scenario():
+            locator = _Locator(_Page())
+            locator.input_value = AsyncMock(return_value="一\r\n二\r\n")
+            await XhsInteractionPolicy(sleep=AsyncMock())._verify_text(
+                locator, "一\n二\n", field="body")
+            locator.input_value.assert_awaited()
+
+        asyncio.run(scenario())
+
+    def test_text_verification_redacts_read_errors_and_untrusted_field_names(self):
+        async def scenario():
+            locator = _Locator(_Page())
+            locator.input_value = AsyncMock(side_effect=RuntimeError("秘密身份"))
+            locator.evaluate = AsyncMock(side_effect=RuntimeError("秘密正文"))
+            with self.assertRaises(XhsTextVerificationError) as caught:
+                await XhsInteractionPolicy(sleep=AsyncMock())._verify_text(
+                    locator, "秘密内容", field="秘密字段")
+            message = str(caught.exception)
+            self.assertNotIn("秘密", message)
+            self.assertIn("字段=文本", message)
+            self.assertIn("状态=读取失败", message)
+
+        asyncio.run(scenario())
+
+    def test_contenteditable_uses_semantic_dom_read_and_stable_verification(self):
+        async def scenario():
+            locator = _Locator(_Page())
+            locator.input_value = AsyncMock(side_effect=RuntimeError("不是表单控件"))
+            locator.evaluate = AsyncMock(return_value="一\n二\n#话题\n")
+            await XhsInteractionPolicy(sleep=AsyncMock())._verify_text(
+                locator, "一\n二\n#话题\n", field="body")
+            self.assertEqual(locator.evaluate.await_count, 2)
+            locator.evaluate.assert_awaited_with(_READ_EDITOR_TEXT)
+
+        asyncio.run(scenario())
+
+    @unittest.skipUnless(shutil.which("node"), "DOM语义脚本测试需要Node.js")
+    def test_dom_reader_preserves_paragraph_topic_and_trailing_empty_lines(self):
+        script = r"""
+const read = READ_SCRIPT;
+const text = value => ({nodeType: 3, nodeName: '#text', nodeValue: value});
+const node = (tag, ...children) => ({nodeType: 1, nodeName: tag, tagName: tag, childNodes: children});
+const cases = [
+    [node('DIV', node('P', text('一')), node('P', text('二'))), '一\n二'],
+    [node('DIV', node('DIV', text('一')), node('DIV', text('二'))), '一\n二'],
+    [node('DIV', text('一'), node('BR'), text('二')), '一\n二'],
+    [node('DIV', node('P', text('一')), node('P', node('BR')), node('P', text('二'))), '一\n\n二'],
+    [node('DIV', node('P', text('一')), node('P', node('BR'))), '一\n'],
+    [node('DIV', node('P', text('一')), node('P', node('BR')), node('P', node('BR'))), '一\n\n'],
+    [node('DIV', node('P', text('正文')), node('P', node('SPAN', text('#话题')), text(' #生活'))), '正文\n#话题 #生活'],
+    [node('DIV', node('P', text('一'), node('BR'), text('二')), node('P', text('三'))), '一\n二\n三'],
+    [node('DIV', text(' 一 ')), ' 一 '],
+    [node('DIV', node('P', text('一'), node('BR'))), '一'],
+    [node('DIV', node('P', text('一'), node('BR'), node('BR'))), '一\n'],
+    [node('DIV', node('P', text('一'), node('BR'), node('BR'), node('BR'))), '一\n\n'],
+    [node('DIV', text('一'), node('SPAN', node('BR')), text('二')), '一\n二'],
+];
+for (const [root, expected] of cases) {
+    const actual = read(root);
+    if (actual !== expected) throw new Error(JSON.stringify({actual, expected}));
+}
+process.stdout.write(JSON.stringify(cases.map(([root]) => read(root))));
+""".replace("READ_SCRIPT", _READ_EDITOR_TEXT)
+        result = subprocess.run(
+            [shutil.which("node"), "-e", script], check=True,
+            capture_output=True, encoding="utf-8")
+        self.assertEqual(len(json.loads(result.stdout)), 13)
 
     def test_visible_page_closes_temporary_page_and_one_shot_context(self):
         async def scenario():

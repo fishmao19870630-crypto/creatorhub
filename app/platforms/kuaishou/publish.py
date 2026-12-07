@@ -234,8 +234,15 @@ async def publish_kuaishou(mgr: BrowserManager, identity: Identity,
                            desc: str, media_paths: List[str], topics: str = "",
                            headed: bool = True, timeout_seconds: int = 180,
                            visibility: str = "public", allow_save: bool = True,
+                           ai_declaration: str = "none",
                            ) -> Tuple[bool, str, str]:
-    """发布一条快手作品，返回 ``(ok, result_url, error)``。"""
+    """发布一条快手作品，返回 ``(ok, result_url, error)``。
+
+    ai_declaration=ai_generated 时勾选发布页「内容声明 → 含有 AI 生成内容」。
+    """
+    from ..declaration import apply_ai_declaration
+
+    want_decl = (ai_declaration or "none").strip().lower() == "ai_generated"
     files = [str(Path(path).resolve()) for path in media_paths
              if path and Path(path).exists()]
     if not files:
@@ -250,6 +257,7 @@ async def publish_kuaishou(mgr: BrowserManager, identity: Identity,
     ctx = await mgr.open_headed(identity)
     page = await ctx.new_page()
     ok, result_url, error = False, "", ""
+    decl_ok = True          # 未要求声明时视为满足
     publish_response = {"seen": False, "ok": False, "message": "", "url": ""}
 
     async def on_response(response):
@@ -309,6 +317,8 @@ async def publish_kuaishou(mgr: BrowserManager, identity: Identity,
         await _choose_visibility(page, visibility)
         # 当前快手图文页未提供稳定的“允许下载”控件；保留参数兼容队列模型。
         _ = allow_save
+        if want_decl:
+            decl_ok = await apply_ai_declaration(page, "kuaishou", logger=_log)
         await page.wait_for_timeout(700)
 
         button = None
@@ -358,6 +368,9 @@ async def publish_kuaishou(mgr: BrowserManager, identity: Identity,
                 result_url = current_url
             else:
                 result_url = publish_response["url"] or MANAGE_URL
+            if want_decl and not decl_ok:
+                error = ("warn:作品已发布,但未能在发布页勾选「含有 AI 生成内容」声明;"
+                         "建议到快手创作者中心手动补充。")
         if not ok and not error:
             png = await _dump(page, "unconfirmed")
             error = ("已点击发布但未收到成功回包；请查看快手窗口是否要求验证码/声明/封面。"

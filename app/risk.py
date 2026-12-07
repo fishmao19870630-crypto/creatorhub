@@ -749,6 +749,17 @@ class RiskController:
                 if self._needs_manual_review(error, signal):
                     state.manual_review_required = True
                     state.manual_review_reason = "平台安全验证待处理；请在账号浏览器完成后人工解除暂停"
+                    # 登记到人工介入队列:工作台前端会弹提示框,AI/MCP 也能查到
+                    try:
+                        from . import human_actions
+                        human_actions.push(
+                            "verify",
+                            state.manual_review_reason,
+                            account_id=getattr(account, "id", None),
+                            platform=getattr(account, "platform", "") or "",
+                            source="engine")
+                    except Exception:  # noqa: BLE001
+                        pass
                 account.write_paused_until = next_at
                 account.write_pause_reason = state.last_risk_reason
             elif category == RiskCategory.NETWORK:

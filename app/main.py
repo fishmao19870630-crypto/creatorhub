@@ -157,6 +157,8 @@ browser: BrowserManager | None = None
 engine: MonitorEngine | None = None
 im_receiver = None      # ImReceiverManager(私信实时接收)
 login_tasks: Dict[str, dict] = {}
+# B站 扫码登录任务(不走浏览器,只保存 qrcode_key 与发起时间,轮询时按 TTL 清理)
+bili_login_tasks: Dict[str, dict] = {}
 # 用户手动打开的账号浏览器窗口(account_id -> BrowserContext),留引用防 GC、便于复用/清理
 open_browsers: Dict[int, Any] = {}
 _file_manager_lock = threading.Lock()
@@ -646,6 +648,8 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="CreatorHub", lifespan=lifespan)
 app.add_middleware(LocalAccessMiddleware)
+from .platforms.bilibili.tv_login import router as bilibili_tv_login_router
+app.include_router(bilibili_tv_login_router)
 WEB_DIR = Path(__file__).parent / "web"
 
 
@@ -688,7 +692,7 @@ async def _xhs_profile(state: str, proxy: str = "", *,
     """用签名直连 API 拿小红书账号资料(me 身份 + otherinfo 昵称/头像/粉丝)。
     返回 (user dict, error)。error == "logged_out" 表示登录态失效。"""
     cookie_str = cookie_str_from_state(state)
-    if not has_a1(cookie_str):
+    if not has_a1(cookie_str) or not _storage_has_cookie(state, "web_session"):
         return {}, "logged_out"
     client = XhsApiClient(cookie_str, user_agent or cfg.engine.user_agent,
                           timeout=cfg.engine.request_timeout_seconds, proxy=proxy)
@@ -787,19 +791,21 @@ async def _enrich_account_profile(account_id: int, state: str, *,
                     dy_transport["effective_mode"] == "api"
                     else browser.identity_for(a0) if browser is not None else None)
 
-    if platform != "douyin" and browser is None:
+    if platform not in {"douyin", "bilibili"} and browser is None:
         return _done("error", "browser_unavailable")
 
     # XHS 创作者号:用创作平台「我的信息」拿资料 + 判活(www 接口对创作态拿不到)
     if platform == "xhs" and creator_state:
-        from .platforms.xhs import creator_profile, creator_check
-        profile_error = ""
-        if detailed:
-            prof, profile_error = await creator_profile(
-                creator_state, proxy=proxy, preserve_error=True)
-        else:
-            prof = await creator_profile(creator_state, proxy=proxy)
-        if prof and (prof.get("nickname") or prof.get("douyin_id")):
+        from .browser.login import fetch_xhs_creator_profile
+        try:
+            prof, profile_error = await fetch_xhs_creator_profile(browser, identity)
+        except Exception as exc:
+            return _done("error", exc)
+        if prof and not prof.get("sec_uid"):
+            # DOM 只有昵称时只能补全未知账号的通用展示名，不能覆盖已有身份。
+            if a0.sec_uid or (a0.nickname or "").strip() not in {"", "小红书账号", "小红书用户"}:
+                return _done("error", "creator_identity_unavailable")
+        if prof and (prof.get("nickname") or prof.get("sec_uid") or prof.get("douyin_id")):
             with get_session() as s:
                 acc = s.get(DouyinAccount, account_id)
                 if acc:
@@ -820,12 +826,9 @@ async def _enrich_account_profile(account_id: int, state: str, *,
                     RiskCategory.NETWORK}:
                 status = "invalid" if category == RiskCategory.AUTH else "error"
                 return _done(status, profile_error)
-        check_error = ""
-        if detailed:
-            chk, check_error = await creator_check(
-                creator_state, proxy=proxy, preserve_error=True)
-        else:
-            chk = await creator_check(creator_state, proxy=proxy)
+        # 创作态不转入主站 self_info，也不另起 HTTP 客户端判活。
+        check_error = profile_error
+        chk = False if profile_error == "logged_out" else None
         if chk is True:
             with get_session() as s:
                 acc = s.get(DouyinAccount, account_id)
@@ -868,6 +871,33 @@ async def _enrich_account_profile(account_id: int, state: str, *,
         elif platform == "tiktok":
             u, err = await fetch_tiktok_self_profile(
                 browser, identity, block_media=True)
+        elif platform == "bilibili":
+            # B站 资料只认 nav(纯 HTTP),不能落到抖音的 self 探测上
+            from .platforms.bilibili.api import BiliApiError, BiliClient
+            from .platforms.bilibili.qrlogin import cookies_dict
+            from .platforms.bilibili.works import bilibili_account_uid, verify_bilibili_identity
+            cookies = cookies_dict(a0.cookie or state)
+            original_uid = bilibili_account_uid(a0)
+            if not original_uid:
+                return _done("error", "identity_mismatch:B站账号UID缺失或不一致")
+            if not cookies.get("SESSDATA"):
+                u, err = {}, "logged_out"
+            else:
+                try:
+                    async with BiliClient(
+                            cookies, proxy=proxy,
+                            timeout=cfg.engine.request_timeout_seconds) as cli:
+                        nav = await cli.nav_info()
+                        identity_error = await verify_bilibili_identity(cli, original_uid, nav=nav)
+                    if identity_error:
+                        u, err = {}, identity_error
+                    else:
+                        u = {"nickname": str(nav.get("uname") or ""),
+                             "mid": str(nav.get("mid") or ""),
+                             "face": str(nav.get("face") or "")}
+                        err = ""
+                except BiliApiError as exc:
+                    u, err = {}, ("logged_out" if exc.category == "auth" else exc)
         else:
             mode = dy_transport["effective_mode"]
             u, err = None, ""
@@ -905,6 +935,11 @@ async def _enrich_account_profile(account_id: int, state: str, *,
         if not acc:
             return _done("error", "error")
         if u:
+            if platform == "bilibili":
+                from .platforms.bilibili.works import bilibili_account_uid
+                if bilibili_account_uid(acc) != str(u.get("mid") or ""):
+                    return _done("error", "identity_mismatch:B站账号身份已变更，未更新资料")
+                acc.uid = str(u["mid"])
             if platform == "xhs":
                 p = parse_xhs_self_user(u)
             elif platform == "kuaishou":
@@ -920,6 +955,15 @@ async def _enrich_account_profile(account_id: int, state: str, *,
                     "follower_count": int(u.get("follower_count") or 0),
                     "following_count": int(u.get("following_count") or 0),
                     "aweme_count": int(u.get("video_count") or 0),
+                }
+            elif platform == "bilibili":
+                p = {
+                    "nickname": u.get("nickname") or "",
+                    "sec_uid": u.get("mid") or "",
+                    "douyin_id": u.get("mid") or "",
+                    "avatar": u.get("face") or "",
+                    "follower_count": 0,
+                    "aweme_count": 0,
                 }
             else:
                 p = parse_self_user(u)
@@ -1019,6 +1063,16 @@ async def _run_login(task_id: str, creator: bool = False, account_id: int | None
     """扫码登录。多账号隔离模型:一账号=一持久 profile。
     - 传 account_id:登录进该账号自己的 profile(重新登录/补创作者登录)。
     - 不传:用「临时 profile」登录,**只有登录成功才建账号**;关窗/超时/取消都不留残号。"""
+    if account_id is not None:
+        with get_session() as s:
+            original = s.get(DouyinAccount, account_id)
+            if original and original.platform == "bilibili":
+                platform = "bilibili"
+    if platform == "bilibili":
+        login_tasks[task_id] = _login_task_state(
+            status="error", platform=platform, creator=creator,
+            account_id=account_id, error="B站请使用原账号专用扫码授权")
+        return
     import os
     import shutil
     from .browser import Identity, generate_identity_fields
@@ -1208,11 +1262,12 @@ async def _run_login(task_id: str, creator: bool = False, account_id: int | None
             is_xhs = platform == "xhs"
             is_tiktok = platform == "tiktok"
             observed_profile = {}
-            if is_xhs and not creator:
+            if is_xhs:
                 raw_observed = getattr(
                     identity, "observed_login_profile", {}) or {}
                 if isinstance(raw_observed, dict):
-                    observed_profile = parse_xhs_self_user(raw_observed)
+                    observed_profile = (dict(raw_observed) if creator
+                                        else parse_xhs_self_user(raw_observed))
             elif is_tiktok:
                 raw_observed = getattr(
                     identity, "observed_login_profile", {}) or {}
@@ -1368,8 +1423,8 @@ async def _run_login(task_id: str, creator: bool = False, account_id: int | None
                 environment=login_environment,
             )
 
-            if is_xhs and not creator:
-                # 主站登录已经给出 user/me（或二维码完成信号）。保留当前
+            if is_xhs and (not creator or observed_profile.get("nickname")):
+                # 登录已观察到本人资料时不再新建页面重采；保留当前
                 # 账号浏览器会话，缺失资料可在同一会话中按需补全。
                 profile_status = (
                     "ok" if observed_profile.get("sec_uid")
@@ -1696,11 +1751,21 @@ class CookieIn(BaseModel):
 @app.post("/api/login/cookie")
 async def login_cookie(body: CookieIn):
     """Cookie 粘贴兜底登录:转成浏览器登录态。"""
-    platform = body.platform if body.platform in ("douyin", "xhs", "kuaishou") else "douyin"
-    state = cookie_string_to_state(body.cookie, platform)
+    platform = body.platform if body.platform in ("douyin", "xhs", "kuaishou", "bilibili") else "douyin"
+    if platform == "bilibili":
+        # B站用 biliup cookie JSON，非浏览器 cookie 串；转 storage_state 入库
+        from .platforms.bilibili.login import bilibili_storage_state, display_name
+        try:
+            state = bilibili_storage_state(body.cookie)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        nickname = body.nickname or display_name(body.cookie) or "B站账号"
+    else:
+        state = cookie_string_to_state(body.cookie, platform)
+        nickname = body.nickname or "Cookie账号"
     with get_session() as s:
         acc = DouyinAccount(
-            nickname=body.nickname or "Cookie账号", platform=platform,
+            nickname=nickname, platform=platform,
             identity_mode="native", cookie=body.cookie.strip(), storage_state=state)
         s.add(acc); s.commit(); s.refresh(acc)
         # 分配画像(profile/UA/指纹/代理):Cookie 会在首次开持久 profile 时桥接注入
@@ -1709,9 +1774,97 @@ async def login_cookie(body: CookieIn):
         return {"account_id": acc.id, "nickname": acc.nickname}
 
 
+# ─── B站 扫码登录(官方 passport 二维码接口,不弹浏览器) ───
+
+def _bili_task_expired(info: dict, ttl: int = 300) -> bool:
+    started = info.get("started_at")
+    return bool(started) and (datetime.utcnow() - started).total_seconds() > ttl
+
+
+@app.post("/api/login/bilibili/qr/start")
+async def login_bilibili_qr_start(proxy: str = "", nickname: str = ""):
+    """申请 B站 登录二维码。返回 PNG data URL,前端直接展示,扫码确认后自动建账号。"""
+    from .platforms.bilibili.qrlogin import BilibiliLoginError, start_qr
+    try:
+        qr = await start_qr(proxy=(proxy or "").strip())
+    except BilibiliLoginError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    task_id = uuid.uuid4().hex
+    bili_login_tasks[task_id] = {
+        "qrcode_key": qr["qrcode_key"],
+        "proxy": (proxy or "").strip(),
+        "nickname": (nickname or "").strip(),
+        "started_at": datetime.utcnow(),
+    }
+    # 清理超过 10 分钟的僵尸任务,避免字典无限增长
+    for tid in [k for k, v in bili_login_tasks.items() if _bili_task_expired(v, 600)]:
+        bili_login_tasks.pop(tid, None)
+    return {"task_id": task_id, "image": qr["image"], "url": qr["url"],
+            "expires_in": qr["expires_in"]}
+
+
+@app.get("/api/login/bilibili/qr/poll")
+async def login_bilibili_qr_poll(task_id: str):
+    """轮询扫码状态:waiting(未扫) / scanned(待确认) / confirmed / expired / error。"""
+    from .platforms.bilibili.qrlogin import (BilibiliLoginError, build_biliup_cookie,
+                                             poll_qr)
+    from .platforms.bilibili.login import bilibili_storage_state
+    info = bili_login_tasks.get(task_id)
+    if not info:
+        return {"status": "expired", "error": "登录任务不存在或已结束,请重新发起"}
+    if _bili_task_expired(info):
+        bili_login_tasks.pop(task_id, None)
+        return {"status": "expired", "error": "二维码已过期,请重新发起"}
+    try:
+        state = await poll_qr(info["qrcode_key"], proxy=info.get("proxy", ""))
+    except BilibiliLoginError as exc:
+        return {"status": "error", "error": str(exc)}
+    status = state.get("state") or "waiting"
+    if status != "confirmed":
+        return {"status": status, "message": state.get("message", "")}
+    cookies = state.get("cookies") or {}
+    profile = state.get("profile") or {}
+    uid = str(profile.get("mid") or cookies.get("DedeUserID") or "")
+    nickname = (profile.get("uname") or info.get("nickname") or "B站账号").strip()
+    try:
+        cookie_json = build_biliup_cookie(
+            cookies, mid=uid, refresh_token=state.get("refresh_token", ""), uname=nickname)
+        storage = bilibili_storage_state(cookie_json)
+    except Exception as exc:  # noqa: BLE001
+        return {"status": "error", "error": f"保存登录态失败:{exc}"}
+    with get_session() as s:
+        acc = None
+        if uid:
+            acc = s.exec(select(DouyinAccount)
+                         .where(DouyinAccount.platform == "bilibili")
+                         .where(DouyinAccount.uid == uid)).first()
+        if acc:
+            acc.cookie = cookie_json
+            acc.storage_state = storage
+            acc.nickname = nickname or acc.nickname
+            acc.avatar = str(profile.get("face") or acc.avatar or "")
+            acc.status = "active"
+            acc.last_active_at = datetime.utcnow()
+            s.add(acc); s.commit(); s.refresh(acc)
+            account_id, reused = acc.id, True
+        else:
+            acc = DouyinAccount(
+                nickname=nickname, platform="bilibili", uid=uid, sec_uid=uid,
+                douyin_id=uid, avatar=str(profile.get("face") or ""),
+                cookie=cookie_json, storage_state=storage,
+                identity_mode="native", status="active",
+                last_active_at=datetime.utcnow(),
+            )
+            s.add(acc); s.commit(); s.refresh(acc)
+            account_id, reused = acc.id, False
+    bili_login_tasks.pop(task_id, None)
+    return {"status": "confirmed", "account_id": account_id, "nickname": nickname,
+            "uid": uid, "reused": reused}
+
+
 @app.get("/api/overview/summary")
 async def overview_summary(platform: str = "douyin"):
-    if platform not in {"douyin", "xhs", "kuaishou", "shipinhao", "tiktok"}:
+    if platform not in {"douyin", "xhs", "kuaishou", "shipinhao", "tiktok", "bilibili"}:
         raise HTTPException(422, "平台类型无效")
     with get_session() as session:
         def count(model, *conditions):
@@ -3405,13 +3558,16 @@ async def refresh_account_profile(account_id: int):
 @app.post("/api/accounts/{account_id}/relogin/start")
 async def relogin_start(account_id: int, scope: str = "auto"):
     """重新登录:更新原账号的登录态(账号是创作者号则走创作中心)。"""
-    if browser is None:
-        raise HTTPException(503, "浏览器未就绪")
     with get_session() as s:
         acc = s.get(DouyinAccount, account_id)
         if not acc:
             raise HTTPException(404, "账号不存在")
         platform = acc.platform
+        if platform == "bilibili":
+            raise HTTPException(400, {"reason": "unsupported_platform",
+                                      "message": "B站请使用原账号专用扫码授权"})
+        if browser is None:
+            raise HTTPException(503, "浏览器未就绪")
         requested_scope = str(scope or "auto").strip().lower()
         if requested_scope not in {"auto", "read", "creator"}:
             raise HTTPException(400, "登录范围取值无效")
@@ -3487,13 +3643,24 @@ async def sync_account_works(account_id: int):
         if engine._proxy_bad(acc):
             raise HTTPException(400, "账号代理不可用")
         platform = acc.platform
-        uid = (acc.douyin_id if platform == "tiktok" else acc.sec_uid) or ""
+        _check_work_sync_platform(platform)
+        if platform == "bilibili":
+            from .platforms.bilibili.works import bilibili_account_uid
+            uid = bilibili_account_uid(acc)
+            if not uid:
+                raise HTTPException(400, {"reason": "identity_mismatch",
+                                          "message": "B站账号UID缺失或不一致，请刷新原账号资料"})
+        else:
+            uid = (acc.douyin_id if platform == "tiktok" else acc.sec_uid) or ""
+        bili_cookie = acc.cookie or acc.storage_state or acc.creator_storage_state or ""
+        direct_proxy = acc.proxy or ""
         transport = (resolve_transport(cfg, "douyin", "account_works", acc)
                      if platform == "douyin" else None)
-        effective_mode = transport["effective_mode"] if transport else "browser"
+        effective_mode = ("api" if platform == "bilibili" else
+                          transport["effective_mode"] if transport else "browser")
         if browser is None and effective_mode in {"browser", "hybrid"}:
             raise HTTPException(503, "浏览器未就绪")
-        identity = (None if platform == "douyin" and effective_mode == "api"
+        identity = (None if effective_mode == "api"
                     else browser.identity_for(acc))
         direct_ua = (identity.ua if identity is not None
                      else (acc.ua or cfg.engine.user_agent))
@@ -3502,6 +3669,12 @@ async def sync_account_works(account_id: int):
         source = "api" if effective_mode == "api" else "browser"
     async def _fetch():
         nonlocal source
+        if platform == "bilibili":
+            source = "api"
+            return await fetch_account_works(
+                browser, identity, platform, uid, cookie=bili_cookie,
+                ua=direct_ua, proxy=direct_proxy,
+                timeout=cfg.engine.request_timeout_seconds)
         if platform == "douyin" and effective_mode in {"api", "hybrid"}:
             cookie = douyin_cookie_from_state(acc.storage_state or acc.creator_storage_state or "")
             api_items, api_err = await fetch_douyin_account_works_api(
@@ -3522,12 +3695,42 @@ async def sync_account_works(account_id: int):
         _fetch, empty_result=[])
     if err.startswith("risk_deferred:"):
         return {"ok": True, "fetched": 0, "added": 0, "skipped": True,
-                "reason": err.split(":", 1)[-1], "source": "deferred",
-                "configured_mode": (transport["configured_mode"]
-                                    if transport else "browser")}
+                "reason": ("风控暂缓，请稍后重试" if platform == "bilibili"
+                           else err.split(":", 1)[-1]), "source": "deferred",
+                "configured_mode": ("api" if platform == "bilibili" else
+                                    transport["configured_mode"] if transport else "browser")}
+    if platform == "bilibili":
+        from .platforms.bilibili.works import WORK_SYNC_SCOPE
+        if err and err != "empty":
+            reason = err.split(":", 1)[0]
+            messages = {
+                "auth": "B站登录凭据缺失或失效，请重新登录",
+                "risk": "B站访问受限，请稍后重试",
+                "identity_mismatch": "B站登录身份与原账号UID不一致，请重新授权原账号",
+                "missing_uid": "账号缺少有效的B站UID，请先刷新资料",
+                "unsupported": "该平台暂不支持同步账号作品",
+            }
+            diagnostic = {}
+            for key in ("code", "status"):
+                match = re.search(rf"(?:^|:){key}=(-?\d+)(?=:|$)", err)
+                if match:
+                    diagnostic[key] = int(match.group(1))
+            raise HTTPException(400, {"reason": reason if reason in messages else "read_failure",
+                                      "message": messages.get(reason, "B站作品读取失败，请稍后重试"),
+                                      **diagnostic})
+        if not items:
+            if err != "empty":
+                raise HTTPException(400, {"reason": "read_failure", "message": "B站作品响应未知，请稍后重试"})
+            return {"ok": True, "fetched": 0, "added": 0, "reason": "empty",
+                    "message": "B站空间暂无公开视频", "source": source,
+                    "scope": WORK_SYNC_SCOPE, "configured_mode": "api"}
     if not items:
         if err and err.startswith("missing_uid"):
             raise HTTPException(400, err.split(":", 1)[-1])
+        if err and err.startswith("empty:"):
+            # 主页明确写着没有笔记:这是空数据,不是抓取失败
+            return {"ok": True, "fetched": 0, "added": 0,
+                    "message": err.split(":", 1)[-1], "source": source}
         raise HTTPException(400, f"未抓到作品:{err or '可能登录态失效/无公开作品'}"
                                  "(详情见服务端控制台日志)")
     now = datetime.utcnow()
@@ -3549,8 +3752,124 @@ async def sync_account_works(account_id: int):
         s.commit()
     return {"ok": True, "fetched": len(items), "added": added,
             "source": source,
-            "configured_mode": (transport["configured_mode"]
-                                if transport else "browser")}
+            **({"scope": WORK_SYNC_SCOPE} if platform == "bilibili" else {}),
+            "configured_mode": ("api" if platform == "bilibili" else
+                                transport["configured_mode"] if transport else "browser")}
+
+
+# 每个平台仅保留最新任务；状态为进程内临时数据，不跨重启恢复。
+_platform_work_sync_jobs: dict[str, dict] = {}
+_platform_work_sync_tasks: dict[str, asyncio.Task] = {}
+_WORK_SYNC_PLATFORMS = {"douyin", "xhs", "kuaishou", "shipinhao", "tiktok", "bilibili"}
+
+
+def _platform_work_sync_view(job: dict) -> dict:
+    return {**job, "results": [dict(row) for row in job["results"]]}
+
+
+def _check_work_sync_platform(platform: str):
+    if platform not in _WORK_SYNC_PLATFORMS:
+        raise HTTPException(400, {"reason": "unsupported_platform",
+                                  "message": "该平台暂不支持同步账号作品"})
+
+
+async def _run_platform_work_sync(job: dict):
+    job["status"] = "running"
+    try:
+        for row in job["results"]:
+            row["status"] = "running"
+            job["current_account_id"] = row["account_id"]
+            try:
+                with get_session() as s:
+                    account = s.get(DouyinAccount, row["account_id"])
+                    unavailable = ("账号已删除" if account is None else
+                                   "账号已变更平台" if account.platform != job["platform"] else "")
+                if unavailable:
+                    row.update(status="failed", error=unavailable)
+                    job["failed"] += 1
+                else:
+                    result = await sync_account_works(row["account_id"])
+                    # 不转发抓取器原始字符串和任意字段，避免认证数据随错误或结果泄露。
+                    for field in ("fetched", "added"):
+                        value = result.get(field)
+                        row[field] = value if type(value) is int and value >= 0 else 0
+                    source = result.get("source")
+                    row["source"] = source if source in {
+                        "api", "browser", "browser_fallback", "deferred"} else ""
+                    if result.get("skipped") or source == "deferred":
+                        row.update(status="deferred", reason="风控暂缓或已跳过，请检查账号状态")
+                        job["deferred"] += 1
+                    elif result.get("ok"):
+                        row["status"] = "completed"
+                        if result.get("message"):
+                            row["message"] = "平台返回空作品结果"
+                        job["succeeded"] += 1
+                    else:
+                        row.update(status="failed", error="同步未成功，请检查账号状态")
+                        job["failed"] += 1
+            except Exception as exc:
+                row["status"] = "failed"
+                if isinstance(exc, HTTPException) and isinstance(exc.detail, dict):
+                    safe_reasons = {
+                        "auth": "B站登录凭据缺失或失效，请重新登录",
+                        "risk": "B站访问受限，请稍后重试",
+                        "identity_mismatch": "B站登录身份与原账号UID不一致",
+                        "missing_uid": "账号缺少有效的B站UID，请先刷新资料",
+                        "read_failure": "B站作品读取失败，请稍后重试",
+                    }
+                    reason = exc.detail.get("reason")
+                    if reason in safe_reasons:
+                        row["reason"] = reason
+                        row["error"] = safe_reasons[reason]
+                row["error"] = row.get("error") or ({404: "账号已删除", 400: "账号状态或作品读取异常",
+                                 503: "同步依赖尚未就绪"}.get(exc.status_code, "作品同步请求失败")
+                                if isinstance(exc, HTTPException) else "作品同步异常")
+                job["failed"] += 1
+            job["processed"] += 1
+            job["updated_at"] = datetime.utcnow().isoformat()
+        job["status"] = "completed"
+    except asyncio.CancelledError:
+        job["status"] = "canceled"
+        for row in job["results"]:
+            if row["status"] in {"pending", "running"}:
+                row["status"] = "canceled"
+        raise
+    finally:
+        job["current_account_id"] = None
+        job["updated_at"] = job["completed_at"] = datetime.utcnow().isoformat()
+
+
+@app.post("/api/platform-work-sync/{platform}", status_code=202)
+async def start_platform_work_sync(platform: str):
+    _check_work_sync_platform(platform)
+    existing = _platform_work_sync_jobs.get(platform)
+    if existing and existing["status"] in {"queued", "running"}:
+        return _platform_work_sync_view(existing)
+    with get_session() as s:
+        accounts = s.exec(select(DouyinAccount).where(
+            DouyinAccount.platform == platform).order_by(DouyinAccount.id)).all()
+        rows = [{"account_id": acc.id, "nickname": acc.nickname or f"账号#{acc.id}",
+                 "status": "pending"} for acc in accounts]
+    now = datetime.utcnow().isoformat()
+    job = {"id": uuid.uuid4().hex, "platform": platform, "status": "queued",
+           "total": len(rows), "processed": 0, "succeeded": 0,
+           "failed": 0, "deferred": 0, "current_account_id": None,
+           "results": rows, "created_at": now, "updated_at": now,
+           "completed_at": None}
+    _platform_work_sync_jobs[platform] = job
+    task = asyncio.create_task(_run_platform_work_sync(job))
+    _platform_work_sync_tasks[platform] = task
+    task.add_done_callback(lambda finished: _platform_work_sync_tasks.pop(platform, None)
+                           if _platform_work_sync_tasks.get(platform) is finished else None)
+    return _platform_work_sync_view(job)
+
+
+@app.get("/api/platform-work-sync/{platform}")
+async def get_platform_work_sync(platform: str):
+    _check_work_sync_platform(platform)
+    job = _platform_work_sync_jobs.get(platform)
+    return (_platform_work_sync_view(job) if job
+            else {"platform": platform, "status": "idle"})
 
 
 # ─────────── 本账号数据分析(B4:粉丝/作品/互动趋势 + 单篇作品表)───────────
@@ -3596,6 +3915,7 @@ async def list_work_comments(work_id: int, limit: int = 300):
         item_id = w.item_id
         rows = s.exec(select(CommentRecord).where(
             CommentRecord.watch_id == 0,
+            CommentRecord.platform == w.platform,
             CommentRecord.aweme_id == item_id)
             .order_by(CommentRecord.id.desc()).limit(limit)).all()
         return [_comment_dict(c) for c in rows]
@@ -3761,6 +4081,8 @@ async def _sync_follows_impl(account_id: int, direction: str = "following",
         if not acc:
             raise HTTPException(404, "账号不存在")
         platform = acc.platform
+        if platform not in {"douyin", "xhs", "kuaishou"}:
+            raise HTTPException(400, {"reason": "unsupported_platform", "message": "该平台暂不支持关注或粉丝同步"})
         uid = acc.sec_uid or ""
         operation = "following_list" if direction == "following" else "followers_list"
         transport = (resolve_transport(cfg, "douyin", operation, acc)
@@ -4036,6 +4358,8 @@ async def sync_dm(account_id: int):
         if not acc:
             raise HTTPException(404, "账号不存在")
         platform = acc.platform
+        if platform not in {"douyin", "xhs", "kuaishou"}:
+            raise HTTPException(400, {"reason": "unsupported_platform", "message": "该平台暂不支持私信同步"})
         dm_transport = (resolve_transport(cfg, "douyin", "dm_sync", acc)
                         if platform == "douyin" else None)
         if dm_transport and dm_transport["effective_mode"] == "unavailable":
@@ -4543,10 +4867,17 @@ async def create_account_action(body: ActionIn, request: Request = None):
     if not (body.target_uid or body.target_sec_uid):
         raise HTTPException(400, "缺目标用户")
     with get_session() as s:
+        account = s.get(DouyinAccount, body.account_id)
+        if not account:
+            raise HTTPException(404, "账号不存在")
+        if account.platform not in {"douyin", "xhs", "kuaishou"}:
+            raise HTTPException(400, {"reason": "unsupported_platform", "message": "该平台暂不支持关注或私信任务"})
         def create():
             acc = s.get(DouyinAccount, body.account_id)
             if not acc:
                 raise HTTPException(404, "账号不存在")
+            if acc.platform not in {"douyin", "xhs", "kuaishou"}:
+                raise HTTPException(400, {"reason": "unsupported_platform", "message": "该平台暂不支持关注或私信任务"})
             t = AccountActionTask(
                 platform=acc.platform, account_id=body.account_id, action=body.action,
                 target_uid=body.target_uid, target_sec_uid=body.target_sec_uid,
@@ -4627,7 +4958,7 @@ async def cancel_account_action(task_id: int):
 
 _PLATFORM_HOST = {"douyin": "douyin.com", "xhs": "xiaohongshu.com",
                   "kuaishou": "kuaishou.com", "shipinhao": "weixin.qq.com",
-                  "tiktok": "tiktok.com"}
+                  "tiktok": "tiktok.com", "bilibili": "bilibili.com"}
 _XHS_USER_ME_API = "/api/sns/web/v2/user/me"
 
 
@@ -4675,6 +5006,8 @@ def _xhs_open_auth_response_handler(evidence: dict):
 async def _opened_page_login_state(page, platform: str,
                                    xhs_evidence: dict | None = None) -> str:
     """Classify the opened page without turning transient UI into auth loss."""
+    if platform == "bilibili":
+        return "unconfirmed"
     current_url = str(getattr(page, "url", "") or "").lower()
     if platform == "douyin":
         visible = await douyin_login_prompt_visible(page)
@@ -4744,6 +5077,54 @@ async def _opened_page_login_state(page, platform: str,
     return "logged_out" if logged_out else "authenticated"
 
 
+class HumanActionIn(BaseModel):
+    kind: str = "verify"                 # verify | login | captcha | other
+    reason: str = ""
+    account_id: int | None = None
+    platform: str = ""
+    task_id: int | None = None
+    source: str = "web"
+    open_url: str = ""
+
+
+@app.get("/api/human-actions")
+async def list_human_actions(status: str = "pending"):
+    """待人工处理的请求(AI/MCP 或引擎登记)。前端轮询它弹提示框。"""
+    from . import human_actions
+    return human_actions.list_rows(status)
+
+
+@app.post("/api/human-actions")
+async def create_human_action(body: HumanActionIn):
+    from . import human_actions
+    platform = body.platform
+    if not platform and body.account_id:
+        with get_session() as s:
+            acc = s.get(DouyinAccount, body.account_id)
+            platform = acc.platform if acc else ""
+    row = human_actions.push(
+        body.kind, body.reason, account_id=body.account_id, platform=platform,
+        task_id=body.task_id, source=body.source or "web", open_url=body.open_url)
+    return row
+
+
+@app.post("/api/human-actions/{action_id}/resolve")
+async def resolve_human_action(action_id: str, note: str = ""):
+    from . import human_actions
+    row = human_actions.resolve(action_id, note=note)
+    if not row:
+        raise HTTPException(404, "该待处理项不存在")
+    return {"ok": True, "action": row}
+
+
+@app.post("/api/human-actions/resolve-account/{account_id}")
+async def resolve_human_actions_for_account(account_id: int):
+    """用户过完验证后,把该账号的待处理项一次性关闭。"""
+    from . import human_actions
+    n = human_actions.resolve_by_account(account_id)
+    return {"ok": True, "resolved": n}
+
+
 @app.post("/api/accounts/{account_id}/open-browser")
 async def open_account_browser(
         account_id: int, url: str = "", environment_check: bool = False):
@@ -4777,8 +5158,11 @@ async def open_account_browser(
                      else "https://www.xiaohongshu.com/"),
             "kuaishou": "https://www.kuaishou.com/",
             "tiktok": "https://www.tiktok.com/",
-            "shipinhao": "https://channels.weixin.qq.com/platform"}.get(
-                platform, "https://www.douyin.com/")
+            "shipinhao": "https://channels.weixin.qq.com/platform",
+            "bilibili": "https://member.bilibili.com/platform/home",
+            "douyin": "https://www.douyin.com/"}.get(platform)
+    if home is None:
+        raise HTTPException(400, "该平台尚未配置账号浏览器入口")
     # 传了 url 且属于本平台域名 -> 停在该地址(否则回首页,防被当跳转开任意站)
     tgt = (url or "").strip()
     if _platform_url_allowed(platform, tgt):
@@ -4810,7 +5194,10 @@ async def open_account_browser(
                         check_opened = check_page is not None
                         if check_page is not None:
                             foreground_page = check_page
-                elif tgt:
+                elif tgt or not _platform_url_allowed(
+                        platform, str(getattr(old_page, "url", "") or "")):
+                    # Repair windows opened on a different platform by an older
+                    # routing map; do not merely focus the stale wrong page.
                     await old_page.goto(
                         home, wait_until="domcontentloaded", timeout=30000)
                 await foreground_page.bring_to_front()
@@ -7042,7 +7429,7 @@ def _validated_collection_input(body: KeywordCollectionIn) \
         -> tuple[str, list[str], str, str, dict]:
     """校验创建/编辑共用的任务配置并返回规范化值。"""
     platform = body.platform.strip().lower()
-    if platform not in {"douyin", "xhs", "kuaishou", "shipinhao", "tiktok"}:
+    if platform not in {"douyin", "xhs", "kuaishou", "shipinhao", "tiktok", "bilibili"}:
         raise HTTPException(400, "批量采集仅支持抖音、小红书、快手、视频号或 TikTok")
     source_type = body.source_type.strip().lower() or "keyword"
     if source_type not in {
@@ -9269,7 +9656,7 @@ async def list_watches(platform: str | None = None):
 
 @app.post("/api/comment-watches")
 async def add_watch(body: WatchIn):
-    platform = body.platform if body.platform in ("douyin", "xhs", "kuaishou", "tiktok") else "douyin"
+    platform = body.platform if body.platform in ("douyin", "xhs", "kuaishou", "tiktok", "bilibili") else "douyin"
     aweme_id = sec_uid = xsec_token = ""
     title = ""
     target_input = _clean_platform_target_input(body.url_or_id, platform)
@@ -9339,6 +9726,33 @@ async def add_watch(body: WatchIn):
             if not sec_uid:
                 raise HTTPException(400, "无法解析 TikTok @username，请粘贴完整主页/作品链接、短链或 @username")
         mode = "public"
+    elif platform == "bilibili":
+        # B站:只做公开评论区读取(BV 号 / 空间 UID),不需要创作中心
+        from .platforms.bilibili.api import (find_short_link, parse_target_id,
+                                             resolve_short_link)
+        ref = parse_target_id(target_input)
+        short = find_short_link(target_input)
+        if short:
+            # App 分享默认给 b23.tv 短链,先跟一次 302 再解析
+            resolved = await resolve_short_link(short)
+            if resolved:
+                merged = parse_target_id(resolved)
+                ref = {"bvid": ref["bvid"] or merged["bvid"],
+                       "mid": ref["mid"] or merged["mid"]}
+        kind = body.kind if body.kind in {"auto", "video", "user"} else "auto"
+        if kind == "auto":
+            kind = "video" if ref["bvid"] else "user"
+        if kind == "video":
+            if not ref["bvid"]:
+                raise HTTPException(400, "无法解析 B站 视频，请粘贴视频链接（含 BV 号）、BV 号或 b23.tv 短链")
+            aweme_id = ref["bvid"]
+            title = "视频 " + aweme_id
+        else:
+            if not ref["mid"]:
+                raise HTTPException(400, "无法解析 B站 UP 主，请粘贴空间链接（space.bilibili.com/UID）、UID 或 b23.tv 短链")
+            sec_uid = ref["mid"]
+            title = "UP主 " + sec_uid
+        mode = "public"
     else:
         kind = body.kind
         if kind == "auto":
@@ -9371,6 +9785,10 @@ async def add_watch(body: WatchIn):
                 raise HTTPException(400, "TikTok 评论监控必须选择一个登录有效的 TikTok 账号")
             if not (account.storage_state or account.creator_storage_state):
                 raise HTTPException(400, "所选 TikTok 账号缺少登录会话，请重新登录")
+        if platform == "bilibili":
+            account = s.get(DouyinAccount, body.account_id) if body.account_id else None
+            if not account or account.platform != "bilibili" or not account.cookie:
+                raise HTTPException(400, "B站评论监控需要一个已扫码登录的 B站账号")
         if kind == "video":
             dup = s.exec(select(CommentWatch).where(CommentWatch.platform == platform)
                          .where(CommentWatch.aweme_id == aweme_id)).first()
@@ -9613,6 +10031,72 @@ async def list_comments(limit: int = 100, watch_id: int | None = None,
             "total": total, "page": page, "page_size": page_size,
             "pages": pages, "has_prev": page > 1, "has_next": page < pages,
         }
+
+
+class CommentReplyIn(BaseModel):
+    text: str = ""
+    as_account_id: int | None = None   # 可选:指定用哪个账号回复(默认用监控绑定的账号)
+
+
+@app.post("/api/comments/{cmid}/reply")
+async def reply_to_comment(cmid: int, body: CommentReplyIn):
+    """人工回复一条已抓取的评论。
+
+    目前只接了 B站(Web API + bili_jct csrf);抖音/小红书/快手/视频号走浏览器写操作,
+    尚未接入此入口,会明确报错而不是静默失败。
+    """
+    text = (body.text or "").strip()
+    if not text:
+        raise HTTPException(400, "回复内容不能为空")
+    if len(text) > 1000:
+        raise HTTPException(400, "回复内容过长(B站 单条上限约 1000 字)")
+    with get_session() as s:
+        rec = s.get(CommentRecord, cmid)
+        if not rec:
+            raise HTTPException(404, "评论不存在")
+        watch = s.get(CommentWatch, rec.watch_id) if rec.watch_id else None
+        account_id = body.as_account_id or (watch.account_id if watch else None)
+        acc = s.get(DouyinAccount, account_id) if account_id else None
+        platform = rec.platform
+        aweme_id = rec.aweme_id
+        target_cid = rec.comment_id
+        root_cid = rec.reply_to or ""
+        acc_cookie = acc.cookie if acc else ""
+        acc_proxy = acc.proxy if acc else ""
+        acc_ua = acc.ua if acc else ""
+        acc_nickname = acc.nickname if acc else "我"
+        acc_uid = acc.uid if acc else ""
+    if platform != "bilibili":
+        raise HTTPException(400, "当前仅支持 B站 手动回复,其他平台的回复仍在适配中")
+    if not acc_cookie:
+        raise HTTPException(400, "该评论监控未绑定可用的 B站 账号,请先在账号页扫码登录")
+    from .platforms.bilibili.api import BiliApiError, BiliClient
+    from .platforms.bilibili.qrlogin import cookies_dict
+    cookies = cookies_dict(acc_cookie)
+    if not cookies.get("SESSDATA"):
+        raise HTTPException(400, "B站 账号登录态无效,请重新扫码登录")
+    async with BiliClient(cookies, ua=acc_ua, proxy=acc_proxy) as client:
+        try:
+            info = await client.video_info(aweme_id)
+            aid = str(info.get("aid") or "")
+            if not aid:
+                raise BiliApiError("无法解析视频 aid")
+            rpid = await client.reply(aid, text,
+                                      root=root_cid or target_cid, parent=target_cid)
+        except BiliApiError as exc:
+            raise HTTPException(400, f"回复失败:{exc}") from exc
+    # 把这条回复也记进评论列表,方便回看(抓取去重按 comment_id,不会与平台评论冲突)
+    with get_session() as s:
+        rec = s.get(CommentRecord, cmid)
+        if rec:
+            s.add(CommentRecord(
+                platform="bilibili", watch_id=rec.watch_id, aweme_id=rec.aweme_id,
+                comment_id=rpid or f"local-{uuid.uuid4().hex[:12]}", text=text,
+                user_nickname=acc_nickname, user_sec_uid=acc_uid,
+                create_time=int(datetime.utcnow().timestamp()),
+                reply_to=rec.comment_id))
+            s.commit()
+    return {"ok": True, "rpid": rpid}
 
 
 @app.delete("/api/comments/{cmid}")
@@ -10141,6 +10625,12 @@ async def publish_upload(files: list[UploadFile] = File(...)):
     return {"files": saved}
 
 
+# AI 内容声明：none=不声明；ai_generated=必须确认原生开关；ai_best_effort=尽力设置，未确认警告后继续。
+# 依《人工智能生成合成内容标识办法》及抖音/小红书/B站/快手 平台规范，AI 生成或
+# AI 合成音视频/文案的作品应主动声明；平台只认发布页的原生开关，正文写一句不算。
+AI_DECLARATIONS = ("none", "ai_generated", "ai_best_effort")
+
+
 class PublishIn(BaseModel):
     account_id: int
     media_type: str = "images"            # images | video
@@ -10154,6 +10644,7 @@ class PublishIn(BaseModel):
     allow_comment: bool = True             # TikTok:允许评论
     allow_duet: bool = True                # TikTok:允许 Duet
     allow_stitch: bool = True              # TikTok:允许 Stitch
+    ai_declaration: str = "none"          # none | ai_generated（严格）| ai_best_effort（尽力）
     scheduled_at: str | None = None       # ISO 带偏移；无偏移按账号时区，空=尽快发
 
 
@@ -10168,6 +10659,7 @@ class PublishUpdate(BaseModel):
     allow_comment: bool | None = None
     allow_duet: bool | None = None
     allow_stitch: bool | None = None
+    ai_declaration: str | None = None
     scheduled_at: str | None = None
 
 
@@ -10190,6 +10682,7 @@ def _publish_dict(t: PublishTask) -> dict:
         "visibility": t.visibility, "allow_save": t.allow_save,
         "allow_comment": t.allow_comment, "allow_duet": t.allow_duet,
         "allow_stitch": t.allow_stitch,
+        "ai_declaration": getattr(t, "ai_declaration", "none") or "none",
         "error": t.error, "media_count": len(json.loads(t.media_json or "[]")),
         "source_platform": t.source_platform, "source_content_id": t.source_content_id,
         "scheduled_at": (utc_iso(t.scheduled_at) if t.scheduled_at_is_utc
@@ -10226,10 +10719,16 @@ async def add_publish(body: PublishIn, request: Request = None):
                 raise HTTPException(400, "media_type 须为 images 或 video")
             acc = s.get(DouyinAccount, body.account_id)
             if not acc or acc.platform not in (
-                    "xhs", "kuaishou", "douyin", "shipinhao", "tiktok"):
+                    "xhs", "kuaishou", "douyin", "shipinhao", "tiktok", "bilibili"):
                 raise HTTPException(
-                    400, "请选择一个已登录的抖音 / 小红书 / 快手 / 视频号 / TikTok 账号")
-            if acc.platform == "xhs":
+                    400, "请选择一个已登录的抖音 / 小红书 / 快手 / 视频号 / TikTok / B站账号")
+            if acc.platform == "bilibili":
+                if body.media_type != "video":
+                    raise HTTPException(400, "B站仅支持视频发布")
+                paths = [p for p in body.media_paths if Path(p).is_file()]
+                if len(paths) != 1:
+                    raise HTTPException(400, "B站每次发布需且仅需 1 个视频文件")
+            elif acc.platform == "xhs":
                 from .platforms.xhs.media import validate_publish_files
                 try:
                     paths = validate_publish_files(body.media_type, body.media_paths)
@@ -10245,22 +10744,31 @@ async def add_publish(body: PublishIn, request: Request = None):
                     if len(paths) != 1:
                         raise HTTPException(422, "TikTok 每个发布任务须选择一个视频")
             pname = {"kuaishou": "快手", "douyin": "抖音",
-                     "shipinhao": "视频号", "tiktok": "TikTok"}.get(
+                     "shipinhao": "视频号", "tiktok": "TikTok", "bilibili": "B站"}.get(
                          acc.platform, "小红书")
-            if acc.platform in ("kuaishou", "douyin", "shipinhao", "tiktok"):
+            if acc.platform == "bilibili":
+                if not (acc.cookie or "").strip():
+                    raise HTTPException(400, "该B站账号未导入 biliup cookie,请重新登录")
+            elif acc.platform in ("kuaishou", "douyin", "shipinhao", "tiktok"):
                 if not (acc.creator_storage_state or acc.storage_state):
                     raise HTTPException(400, f"该{pname}账号不可发布:请先在账号页完成登录")
             elif not (acc.creator_storage_state or has_creator_cookies(acc.storage_state)):
                 raise HTTPException(400, "该账号不可发布:请对该号完成「小红书扫码登录」或「创作者登录」")
             vis = body.visibility if body.visibility in ("public", "friends", "private") else "public"
+            decl = (body.ai_declaration or "none").strip().lower()
+            if decl not in AI_DECLARATIONS:
+                raise HTTPException(400, "ai_declaration 须为 none、ai_generated 或 ai_best_effort")
+            if acc.platform == "kuaishou" and decl == "ai_best_effort":
+                raise HTTPException(400, "快手暂不支持 ai_best_effort 声明策略")
             t = PublishTask(
                 platform=acc.platform, account_id=body.account_id, media_type=body.media_type,
-                title=body.title.strip()[:20], desc=body.desc, topics=body.topics,
+                title=body.title.strip()[:80 if acc.platform == "bilibili" else 20], desc=body.desc, topics=body.topics,
                 location=(body.location or "").strip()[:60],
                 visibility=vis, allow_save=bool(body.allow_save),
                 allow_comment=bool(body.allow_comment),
                 allow_duet=bool(body.allow_duet),
                 allow_stitch=bool(body.allow_stitch),
+                ai_declaration=decl,
                 media_json=json.dumps(paths),
                 scheduled_at=_parse_when(body.scheduled_at, acc.timezone_id),
             )
@@ -10305,11 +10813,20 @@ async def update_publish(tid: int, body: PublishUpdate):
             t.allow_duet = body.allow_duet
         if body.allow_stitch is not None:
             t.allow_stitch = body.allow_stitch
+        if body.ai_declaration is not None:
+            decl = (body.ai_declaration or "none").strip().lower()
+            if decl not in AI_DECLARATIONS:
+                raise HTTPException(400, "ai_declaration 须为 none、ai_generated 或 ai_best_effort")
+            if t.platform == "kuaishou" and decl == "ai_best_effort":
+                raise HTTPException(400, "快手暂不支持 ai_best_effort 声明策略")
+            t.ai_declaration = decl
         if "scheduled_at" in body.model_fields_set:
             account = s.get(DouyinAccount, t.account_id) if t.account_id else None
             t.scheduled_at = _parse_when(body.scheduled_at, account.timezone_id if account else "Asia/Shanghai")
             t.scheduled_at_is_utc = True
-        if t.status in ("draft", "failed", "canceled"):
+        declaration_only = body.model_fields_set == {"ai_declaration"}
+        if t.status in ("draft", "failed", "canceled") and not (
+                t.status == "failed" and declaration_only):
             t.status = "pending"
             t.error = ""
         s.add(t); s.commit(); s.refresh(t)
@@ -10321,6 +10838,25 @@ async def run_publish(tid: int):
     if not engine:
         raise HTTPException(503, "引擎未就绪")
     return await engine.publish_task(tid)
+
+
+@app.post("/api/publish/{tid}/trigger")
+async def trigger_publish(tid: int):
+    """异步触发发布:立刻返回,任务在后台执行。
+
+    给 MCP / 外部自动化用——发布可能要几分钟(视频上传、转码),同步接口会把
+    调用方卡死。调用后轮询 GET /api/publish 看 status。
+    """
+    if not engine:
+        raise HTTPException(503, "引擎未就绪")
+    with get_session() as s:
+        t = s.get(PublishTask, tid)
+        if not t:
+            raise HTTPException(404, "发布任务不存在")
+        if t.status not in ("pending", "failed", "draft"):
+            raise HTTPException(409, f"任务当前状态为 {t.status}，不能重复触发")
+    asyncio.create_task(engine.publish_task(tid))
+    return {"ok": True, "task_id": tid, "status": "triggered"}
 
 
 @app.delete("/api/publish/{tid}")
@@ -10347,7 +10883,7 @@ async def _xhs_account_uid(state: str, proxy: str = "", *,
     """拿到该账号自己的 user_id(self_info → 创作平台资料兜底)。"""
     from .platforms.xhs import XhsApiClient, cookie_str_from_state, has_a1, creator_profile
     cookie = cookie_str_from_state(state)
-    if has_a1(cookie):
+    if has_a1(cookie) and _storage_has_cookie(state, "web_session"):
         try:
             client = XhsApiClient(cookie, user_agent or cfg.engine.user_agent,
                                   timeout=cfg.engine.request_timeout_seconds, proxy=proxy)
@@ -10824,6 +11360,46 @@ def _rule_dict(r: CommentRule) -> dict:
     }
 
 
+async def _resolve_bili_target(target: str, *, want: str = "bvid") -> str:
+    """把 B站 链接 / BV 号 / UID / b23.tv 短链 解析成 bvid 或 mid(解析不出返回空串)。
+
+    want="bvid" 且只拿到 UID 时，退一步取该 UP 主最新一条投稿；
+    want="mid" 且只拿到 BV 号时，反查视频的 owner mid。
+    """
+    from .platforms.bilibili.api import (BiliClient, find_short_link,
+                                         parse_target_id, resolve_short_link)
+
+    text = (target or "").strip()
+    if not text:
+        return ""
+    short = find_short_link(text)
+    if short:
+        text = await resolve_short_link(short, proxy="") or text
+    ref = parse_target_id(text)
+    bvid, mid = ref.get("bvid") or "", ref.get("mid") or ""
+    if want == "bvid":
+        if bvid:
+            return bvid
+        if not mid:
+            return ""
+        try:
+            async with BiliClient({}) as client:
+                works = await client.user_videos(mid, limit=1)
+        except Exception:  # noqa: BLE001
+            return ""
+        return str((works[0] or {}).get("bvid") or "") if works else ""
+    if mid:
+        return mid
+    if not bvid:
+        return ""
+    try:
+        async with BiliClient({}) as client:
+            info = await client.video_info(bvid)
+    except Exception:  # noqa: BLE001
+        return ""
+    return str(info.get("owner_mid") or "")
+
+
 async def _resolve_rule_target(platform: str, mode: str, target_kind: str, target: str):
     """把 mode/target_kind/target 解析成 (kind, sec_uid, aweme_id, keyword, xsec_token)。
     解析失败抛 HTTPException。POST 与 PUT(改目标)共用。"""
@@ -10834,9 +11410,9 @@ async def _resolve_rule_target(platform: str, mode: str, target_kind: str, targe
             keyword = (target or "").strip()
             if not keyword:
                 raise HTTPException(400, "请填写要评论的搜索关键词")
-            if platform in ("douyin", "kuaishou"):
-                pn = "快手" if platform == "kuaishou" else "抖音"
-                raise HTTPException(400, f"{pn}暂不支持关键词发现,请用「创作者」模式")
+            if platform in ("douyin", "kuaishou", "bilibili"):
+                pn = {"kuaishou": "快手", "bilibili": "B站"}.get(platform, "抖音")
+                raise HTTPException(400, f"{pn}暂不支持关键词发现,请用「指定 UP 主/博主」模式")
         else:
             if platform == "xhs":
                 ref = await xhs_resolve_user(target, cfg.engine.user_agent)
@@ -10847,6 +11423,11 @@ async def _resolve_rule_target(platform: str, mode: str, target_kind: str, targe
                 sec_uid = await resolve_ks_user_id(target, cfg.engine.user_agent)
                 if not sec_uid:
                     raise HTTPException(400, "无法解析快手创作者(主页链接 / 短链 / user_id)")
+            elif platform == "bilibili":
+                sec_uid = await _resolve_bili_target(target, want="mid")
+                if not sec_uid:
+                    raise HTTPException(
+                        400, "无法解析 B站 UP 主(空间链接 space.bilibili.com/UID、UID 或 b23.tv 短链)")
             else:
                 sec_uid = await resolve_sec_uid(target, cfg.engine.user_agent)
                 if not sec_uid:
@@ -10863,6 +11444,11 @@ async def _resolve_rule_target(platform: str, mode: str, target_kind: str, targe
                 aweme_id = await resolve_ks_photo_id(target, cfg.engine.user_agent)
                 if not aweme_id:
                     raise HTTPException(400, "无法解析快手作品 id(作品链接 / 短链 / photo_id)")
+            elif platform == "bilibili":
+                aweme_id = await _resolve_bili_target(target, want="bvid")
+                if not aweme_id:
+                    raise HTTPException(
+                        400, "无法解析 B站 视频(视频链接 / BV 号 / b23.tv 短链)")
             else:
                 aweme_id = await resolve_aweme_id(target, cfg.engine.user_agent)
                 if not aweme_id:
@@ -10902,17 +11488,18 @@ async def add_comment_rule(body: CommentRuleIn, request: Request = None):
         previous = replay_if_exists(s, request=request, scope="comment-rule", body=body)
         if previous is not None:
             return previous
-    platform = body.platform if body.platform in ("douyin", "xhs", "kuaishou") else "douyin"
+    platform = body.platform if body.platform in ("douyin", "xhs", "kuaishou", "bilibili") else "douyin"
     mode = body.mode if body.mode in ("auto_reply", "auto_comment") else "auto_reply"
     templates = [t.strip() for t in body.templates if t.strip()]
     if not templates:
         raise HTTPException(400, "请至少配置一条文案模板(AI 生成失败时回退用)")
-    _pn = {"xhs": "小红书", "kuaishou": "快手"}.get(platform, "抖音")
+    _pn = {"xhs": "小红书", "kuaishou": "快手", "bilibili": "B站"}.get(platform, "抖音")
     with get_session() as s:
         acc = s.get(DouyinAccount, body.account_id)
         if not acc or acc.platform != platform:
             raise HTTPException(400, f"请选择一个已登录的{_pn}账号")
-        if not (acc.storage_state or acc.creator_storage_state):
+        if not (acc.cookie if platform == "bilibili"
+                else (acc.storage_state or acc.creator_storage_state)):
             raise HTTPException(400, "该账号未登录,发评论需要登录态")
 
     kind, sec_uid, aweme_id, keyword, xsec_token = await _resolve_rule_target(
@@ -10950,7 +11537,8 @@ async def update_comment_rule(rid: int, body: CommentRuleUpdate):
             acc = s.get(DouyinAccount, body.account_id)
             if not acc or acc.platform != platform:
                 raise HTTPException(400, "账号无效或与规则平台不一致")
-            if not (acc.storage_state or acc.creator_storage_state):
+            if not (acc.cookie if platform == "bilibili"
+                    else (acc.storage_state or acc.creator_storage_state)):
                 raise HTTPException(400, "该账号未登录,发评论需要登录态")
 
     # 改目标:mode/target_kind/target 任一传入则整体重解析

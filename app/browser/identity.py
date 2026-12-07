@@ -98,6 +98,10 @@ class Identity:
     browser_runtime_id: str = ""
     # 扫码页已经观察到的当前用户资料，仅在本次登录内存中传递；不参与指纹签名。
     observed_login_profile: dict = field(default_factory=dict, repr=False)
+    # 运行期保存的乐观锁基线，不参与浏览器指纹签名。
+    session_snapshots: dict = field(default_factory=dict, repr=False)
+    session_user_id: str = ""
+    session_profile_dir: str = ""
 
     @property
     def key(self):
@@ -122,6 +126,8 @@ class Identity:
         pdir = acc.profile_dir or str(Path(profiles_root) / f"acc_{acc.id}")
         bridge = tuple(s for s in (getattr(acc, "storage_state", ""),
                                    getattr(acc, "creator_storage_state", "")) if s)
+        # bridge按web、creator顺序合并；同键后者优先，视频号新扫码创作态不会
+        # 被遗留旧读态覆盖，实际profile已有Cookie仍优先于这两份快照。
         return cls(
             account_id=acc.id, profile_dir=pdir,
             platform=getattr(acc, "platform", "") or "",
@@ -165,6 +171,12 @@ class Identity:
             geo_lat=getattr(acc, "geo_lat", 0.0) or 0.0,
             geo_lon=getattr(acc, "geo_lon", 0.0) or 0.0,
             bridge_states=bridge,
+            session_snapshots={
+                "web": getattr(acc, "storage_state", "") or "",
+                "creator": getattr(acc, "creator_storage_state", "") or "",
+            },
+            session_user_id=str(getattr(acc, "sec_uid", "") or ""),
+            session_profile_dir=getattr(acc, "profile_dir", "") or "",
         )
 
 

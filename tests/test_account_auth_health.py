@@ -218,6 +218,42 @@ def test_self_client_rejects_error_or_guest_profile(payload):
     assert asyncio.run(client.fetch_self_profile()) is None
 
 
+def test_xhs_creator_refresh_uses_account_browser_without_main_site_session(health, monkeypatch):
+    import app.browser.login as login
+    creator_state = '{"cookies":[{"name":"galaxy_creator_session_id","value":"fixture"}]}'
+    account_id = store(DouyinAccount(platform="xhs", nickname="小红书账号",
+                                    creator_storage_state=creator_state))
+    profile = AsyncMock(return_value=({"nickname": "轻音漫行", "sec_uid": "fixture-self",
+                                       "avatar": "fixture-avatar"}, ""))
+    main_profile = AsyncMock(side_effect=AssertionError("不可访问主站本人接口"))
+    monkeypatch.setattr(login, "fetch_xhs_creator_profile", profile)
+    monkeypatch.setattr(main, "fetch_xhs_self_profile", main_profile)
+    assert asyncio.run(main._enrich_account_profile(account_id, creator_state)) == "ok"
+    profile.assert_awaited_once()
+    main_profile.assert_not_awaited()
+    with db.get_session() as session:
+        account = session.get(DouyinAccount, account_id)
+        assert account.nickname == "轻音漫行"
+        assert account.sec_uid == "fixture-self"
+        assert account.avatar == "fixture-avatar"
+        assert not account.storage_state
+
+
+@pytest.mark.parametrize("nickname,uid", [("已有真名", ""), ("小红书账号", "known-self")])
+def test_creator_dom_name_without_uid_cannot_overwrite_known_account(health, monkeypatch, nickname, uid):
+    import app.browser.login as login
+    creator_state = '{"cookies":[{"name":"galaxy_creator_session_id","value":"fixture"}]}'
+    account_id = store(DouyinAccount(platform="xhs", nickname=nickname, sec_uid=uid,
+                                    creator_storage_state=creator_state))
+    monkeypatch.setattr(login, "fetch_xhs_creator_profile", AsyncMock(return_value=(
+        {"nickname": "未经身份确认的昵称"}, "")))
+    assert asyncio.run(main._enrich_account_profile(account_id, creator_state)) == "error"
+    with db.get_session() as session:
+        account = session.get(DouyinAccount, account_id)
+        assert account.nickname == nickname
+        assert account.sec_uid == uid
+
+
 def test_self_client_normalizes_http_401_as_auth_loss():
     client = DouyinClient("sessionid=TOKEN", "fixture")
     client._get_json = AsyncMock(return_value=None)

@@ -284,6 +284,7 @@ class BrowserManager:
         self._fingerprint_backend = self._default_fingerprint_backend()
         self._pw = None
         self._contexts: Dict[Any, BrowserContext] = {}   # key -> 持久化 context
+        self._pending_writes: Dict[Any, object] = {}    # 进程内待核对写入，独立于任务锁
         self._startup_pages: Dict[Any, tuple] = {}
         self._douyin_api_observers: Dict[Any, tuple] = {}
         self._cdp_sessions: Dict[Any, Any] = {}
@@ -639,7 +640,7 @@ class BrowserManager:
     async def stop(self):
         async with self._cv_lock:
             for key in list(self._contexts):
-                await self._close_key_unlocked(key)
+                await self._close_key_unlocked(key, force=True)
         if self._pw:
             await self._pw.stop()
         self._pw = None
@@ -1082,7 +1083,20 @@ class BrowserManager:
         if proxy:
             kwargs["proxy"] = proxy
         try:
-            ctx = await self._pw.chromium.launch_persistent_context(**kwargs)
+            try:
+                ctx = await self._pw.chromium.launch_persistent_context(**kwargs)
+            except Exception as first_exc:
+                # Windows 上以管理员令牌运行时，Chrome 的沙箱初始化会直接退出
+                # (exit code 0x80000003)，Patchright 只能看到 TargetClosedError，
+                # 且没有任何 stderr。这里降级为 --no-sandbox 再试一次；只有明确
+                # 是沙箱开关导致的启动失败才降级，profile 冲突仍按下面的逻辑上报。
+                if (os.name == "nt" and kwargs.get("chromium_sandbox")
+                        and type(first_exc).__name__ == "TargetClosedError"
+                        and not profile_is_locked(pdir)):
+                    kwargs["chromium_sandbox"] = False
+                    ctx = await self._pw.chromium.launch_persistent_context(**kwargs)
+                else:
+                    raise
         except Exception as exc:
             if relay is not None:
                 with suppress(Exception):
@@ -1147,13 +1161,21 @@ class BrowserManager:
     async def _bridge_identity_cookies(
             ctx: BrowserContext, identity: Identity,
             *, assume_empty: bool = False, overwrite: bool = False) -> None:
+        if identity.platform in {"xhs", "shipinhao"} and not hasattr(
+                ctx, "_creatorhub_session_baseline"):
+            from .session_persistence import session_baseline
+            ctx._creatorhub_session_baseline = session_baseline(identity)
+            ctx._creatorhub_session_save_lock = asyncio.Lock()
         if not identity.bridge_states:
             return
         try:
-            # 常驻后台 context 默认保护 profile 中平台刚刷新的 Cookie。显式切到
-            # 临时有头采集窗口时则以数据库账号登录态为准，覆盖 profile 里可能残留的
-            # 访客/登出 Cookie，行为与“账号 → 打开浏览器”保持一致。
-            existing = [] if (assume_empty or overwrite) else await ctx.cookies()
+            # 默认保护 profile 刚刷新的 Cookie；其它平台显式有头采集仍可按
+            # 既有逻辑用数据库快照覆盖，小红书与视频号始终以固定 profile 优先。
+            if identity.platform in {"xhs", "shipinhao"}:
+                # 这两个平台的固定 profile 优先，显式有头读取也不回灌旧快照。
+                existing = await ctx.cookies()
+            else:
+                existing = [] if (assume_empty or overwrite) else await ctx.cookies()
             cookies = _bridge_cookies(identity.bridge_states, existing)
             if cookies:
                 await ctx.add_cookies(cookies)
@@ -1169,7 +1191,19 @@ class BrowserManager:
             victim = min(cands, key=lambda k: self._last_used.get(k, 0))
             await self._close_key_unlocked(victim)
 
+    def has_pending_write(self, key: Any) -> bool:
+        return key in self._pending_writes
+
+    def release_pending_write(self, key: Any, context: BrowserContext) -> bool:
+        """人工核对或确认未开始上传后显式释放；不代表投稿成功。"""
+        if self._pending_writes.get(key) is not context:
+            return False
+        self._pending_writes.pop(key, None)
+        return True
+
     def _key_locked(self, key: Any) -> bool:
+        if self.has_pending_write(key):
+            return True
         candidates = (key, f"acc:{key}") if isinstance(key, int) else (key,)
         if any(
             candidate in self._locks and self._locks[candidate].locked()
@@ -1191,7 +1225,10 @@ class BrowserManager:
                 return False
         return True
 
-    async def _close_key_unlocked(self, key: Any) -> None:
+    async def _close_key_unlocked(self, key: Any, *, force: bool = False) -> None:
+        if self.has_pending_write(key) and not force:
+            raise RuntimeError("write_uncertain:账号仍有上传或待核对投稿，请先人工核对或关闭原窗口")
+        self._pending_writes.pop(key, None)
         ctx = self._contexts.pop(key, None)
         self._startup_pages.pop(key, None)
         session = self._cdp_sessions.pop(key, None)
@@ -1225,6 +1262,7 @@ class BrowserManager:
         """Drop cache entries when callers close a managed context directly."""
         keys = [key for key, value in self._contexts.items() if value is ctx]
         for key in keys:
+            self.release_pending_write(key, ctx)
             self._contexts.pop(key, None)
             self._startup_pages.pop(key, None)
             self._cdp_sessions.pop(key, None)
@@ -1260,6 +1298,7 @@ class BrowserManager:
             if new_key in self._contexts:
                 await self._close_key_unlocked(new_key)
             maps = (
+                self._pending_writes,
                 self._contexts,
                 self._startup_pages,
                 self._douyin_api_observers,
@@ -1360,6 +1399,32 @@ class BrowserManager:
             if key in self._cdp_sessions:
                 self._cdp_sessions[key].last_used = self._last_used[key]
             return ctx
+
+    async def save_authenticated_session(
+            self, identity: Identity, *, scope: str,
+            authenticated_user_id: str, context: BrowserContext | None = None) -> bool:
+        """只能由可靠本人认证成功分支调用；不启动浏览器，不猜测登录态。"""
+        if identity.platform not in {"xhs", "shipinhao"}:
+            return False
+        ctx = context if context is not None else self._contexts.get(identity.key)
+        if ctx is None or self._contexts.get(identity.key) is not ctx:
+            return False
+        baseline = getattr(ctx, "_creatorhub_session_baseline", None)
+        lock = getattr(ctx, "_creatorhub_session_save_lock", None)
+        if baseline is None or lock is None:
+            return False
+        try:
+            async with lock:
+                state = await ctx.storage_state()
+                if self._contexts.get(identity.key) is not ctx:
+                    return False
+                from .session_persistence import persist_authenticated_state
+                return persist_authenticated_state(
+                    identity, baseline, scope=scope,
+                    authenticated_user_id=authenticated_user_id, state=state)
+        except Exception:
+            # 会话备份失败不能把已经确认有效的认证反向判成失效。
+            return False
 
     async def probe_browser_exit(self, identity: Identity,
                                  timeout_ms: int = 15000) -> Dict[str, str]:
@@ -1817,7 +1882,14 @@ class BrowserManager:
         """Backward-compatible alias for the former CDP-only collector."""
         return await self.collect_idle_sessions(now=now)
 
-    async def open_headed(self, identity: Identity) -> BrowserContext:
+    async def open_write_context(self, identity: Identity) -> BrowserContext:
+        """只在打开和登记时持有账号锁，上传等待不占网络或发布信号量。"""
+        async with self.lock_for(("pending-write", identity.key)):
+            if self.has_pending_write(identity.key):
+                raise RuntimeError("write_uncertain:账号已有上传或待核对投稿，未再次提交；请核对原窗口")
+            return await self.open_headed(identity, _protect_write=True)
+
+    async def open_headed(self, identity: Identity, *, _protect_write: bool = False) -> BrowserContext:
         """Return one account-owned headed context.
 
         Non-XHS accounts used to launch a visible context without registering it
@@ -1834,15 +1906,18 @@ class BrowserManager:
                                     CHROMIUM_WINDOW_CLASSES, "", 1.5)
             return ctx
         snapshot = capture_window_snapshot(CHROMIUM_WINDOW_CLASSES)
-        await self.close_context(identity.key)
-        ctx = await self._launch_persistent(identity, headless=False)
-        effective_backend = self.effective_browser_backend(identity)
-        runtime_id = (
-            self.effective_fingerprint_runtime_id(identity)
-            if effective_backend == FINGERPRINT_CHROMIUM_BACKEND else "")
-        proxy_signature = self.proxy_signature(identity.proxy)
         async with self._cv_lock:
+            await self._close_key_unlocked(identity.key)
+            await self._evict_if_needed()
+            ctx = await self._launch_persistent(identity, headless=False)
+            effective_backend = self.effective_browser_backend(identity)
+            runtime_id = (
+                self.effective_fingerprint_runtime_id(identity)
+                if effective_backend == FINGERPRINT_CHROMIUM_BACKEND else "")
+            proxy_signature = self.proxy_signature(identity.proxy)
             self._contexts[identity.key] = ctx
+            if _protect_write:
+                self._pending_writes[identity.key] = ctx
             self._startup_pages[identity.key] = tuple(
                 page for page in (getattr(ctx, "pages", ()) or ())
                 if getattr(page, "url", "") == "about:blank")
